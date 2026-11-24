@@ -1,4 +1,5 @@
 from fastmcp.server.auth import AccessToken, RemoteAuthProvider, TokenVerifier
+from fastmcp.server.dependencies import get_access_token
 
 from valohai_mcp.api import ValohaiAPI, ValohaiAPIError
 from valohai_mcp.settings import Settings
@@ -33,3 +34,11 @@ def create_auth_provider(settings: Settings) -> RemoteAuthProvider:
         base_url=settings.public_url,
         scopes_supported=SCOPES,
     )
+
+
+def get_request_api(valohai_url: str) -> ValohaiAPI:
+    """The Valohai API, authenticated as the user of the current MCP request."""
+    token = get_access_token()
+    if token is None:
+        raise RuntimeError("A tool was called without an authenticated request; the server must require auth")
+    return ValohaiAPI(valohai_url, token.token)
