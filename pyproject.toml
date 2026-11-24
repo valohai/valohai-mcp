@@ -1,0 +1,62 @@
+[project]
+name = "valohai-mcp"
+version = "0.1.0"
+description = "MCP server for the Valohai MLOps platform"
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "fastmcp>=4.2.3",
+    "httpx>=0.28.1",
+]
+
+[project.scripts]
+valohai-mcp = "valohai_mcp.__main__:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=9",
+    "pytest-asyncio>=1.2",
+    "respx>=0.22",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+filterwarnings = ["error"]
+testpaths = ["tests"]
+
+[tool.ruff]
+preview = true
+target-version = "py314"
+line-length = 120
+
+[tool.ruff.lint]
+select = [
+    "B", # bugbear
+    "C4", # comprehensions
+    "COM", # trailing commas
+    "E", # pycodestyle
+    "F", # pyflakes
+    "I", # isort
+    "PL", # pylint
+    "RUF", # ruff
+    "S", # bandit
+    "SIM", # simplify
+    "TRY", # tryceratops
+    "UP", # pyupgrade
+    "W", # pycodestyle warnings
+]
+ignore = [
+    "missing-trailing-comma", # conflicts with the formatter
+    "line-too-long", # line too long (the formatter handles it)
+    "magic-value-comparison", # magic numbers
+    "no-self-use", # `self` not used in method
+    "raise-vanilla-args", # long messages outside the exception class
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["assert"]

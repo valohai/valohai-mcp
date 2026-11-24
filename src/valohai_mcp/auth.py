@@ -1,0 +1,35 @@
+from fastmcp.server.auth import AccessToken, RemoteAuthProvider, TokenVerifier
+
+from valohai_mcp.api import ValohaiAPI, ValohaiAPIError
+from valohai_mcp.settings import Settings
+
+#: `token:read` issues a read-only API token, `token` a full one (see Valohai's OIDC provider).
+SCOPES = ["token:read", "token"]
+
+
+class ValohaiTokenVerifier(TokenVerifier):
+    """
+    Valohai access tokens are opaque, so a token is checked by asking the API who it belongs to.
+    """
+
+    def __init__(self, valohai_url: str) -> None:
+        super().__init__()
+        self.valohai_url = valohai_url
+
+    async def verify_token(self, token: str) -> AccessToken | None:
+        try:
+            me = await ValohaiAPI(self.valohai_url, token).get("users/me/")
+        except ValohaiAPIError as e:
+            if e.status_code in {401, 403}:
+                return None
+            raise
+        return AccessToken(token=token, client_id=str(me["username"]), scopes=[])
+
+
+def create_auth_provider(settings: Settings) -> RemoteAuthProvider:
+    return RemoteAuthProvider(
+        token_verifier=ValohaiTokenVerifier(settings.valohai_url),
+        authorization_servers=[settings.valohai_url],
+        base_url=settings.public_url,
+        scopes_supported=SCOPES,
+    )

@@ -1,0 +1,29 @@
+from collections.abc import AsyncIterator, Iterator
+
+import pytest
+import respx
+from fastmcp.utilities.tests import ASGIServer, asgi_server
+
+from valohai_mcp.server import create_server
+from valohai_mcp.settings import Settings
+
+VALOHAI_URL = "https://valohai.test"
+VALID_TOKEN = "vhoat_valid"  # ruff: ignore[hardcoded-password-string]
+
+
+@pytest.fixture
+def valohai_api() -> Iterator[respx.MockRouter]:
+    """The Valohai API, knowing one user whose token is `VALID_TOKEN`."""
+    with respx.mock(base_url=f"{VALOHAI_URL}/api/v0/", assert_all_called=False) as router:
+        router.get("users/me/", headers={"Authorization": f"Bearer {VALID_TOKEN}"}).respond(
+            json={"id": 1, "username": "alice"},
+        )
+        router.get("users/me/").respond(401, json={"message": "Invalid token."})
+        yield router
+
+
+@pytest.fixture
+async def server(valohai_api: respx.MockRouter) -> AsyncIterator[ASGIServer]:
+    settings = Settings(valohai_url=VALOHAI_URL, public_url="http://127.0.0.1", host="127.0.0.1", port=0)
+    async with asgi_server(create_server(settings)) as running_server:
+        yield running_server
