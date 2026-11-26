@@ -28,7 +28,7 @@ class ValohaiAPI:
             resp = await client.get(
                 f"{self.base_url}/api/v0/{path}",
                 params=params,
-                headers={"Authorization": f"Bearer {self.token}"},
+                headers={"Authorization": f"Token {self.token}"},
             )
         if resp.status_code != 200:
             raise ValohaiAPIError(path, resp.status_code, resp.text)

@@ -15,7 +15,7 @@ VALID_TOKEN = "vhoat_valid"  # ruff: ignore[hardcoded-password-string]
 def valohai_api() -> Iterator[respx.MockRouter]:
     """The Valohai API, knowing one user whose token is `VALID_TOKEN`."""
     with respx.mock(base_url=f"{VALOHAI_URL}/api/v0/", assert_all_called=False) as router:
-        router.get("users/me/", headers={"Authorization": f"Bearer {VALID_TOKEN}"}).respond(
+        router.get("users/me/", headers={"Authorization": f"Token {VALID_TOKEN}"}).respond(
             json={"id": 1, "username": "alice"},
         )
         router.get("users/me/").respond(401, json={"message": "Invalid token."})
