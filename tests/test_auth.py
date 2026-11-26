@@ -3,7 +3,7 @@ import pytest
 from fastmcp.utilities.tests import ASGIServer
 from mcp.shared.exceptions import MCPError
 
-from tests.conftest import VALOHAI_URL
+from tests.conftest import VALOHAI_HOST
 
 
 async def test_unauthenticated_client_is_pointed_to_valohai(server: ASGIServer):
@@ -16,7 +16,7 @@ async def test_unauthenticated_client_is_pointed_to_valohai(server: ASGIServer):
         )
         metadata = (await client.get("/.well-known/oauth-protected-resource/mcp")).json()
     assert metadata["resource"] == "http://127.0.0.1/mcp"
-    assert metadata["authorization_servers"] == [VALOHAI_URL]
+    assert metadata["authorization_servers"] == [VALOHAI_HOST]
     assert metadata["scopes_supported"] == ["token:read", "token"]
 
 

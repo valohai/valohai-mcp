@@ -17,7 +17,7 @@ class Settings:
         host = environ.get("VALOHAI_MCP_HOST", "localhost")
         port = int(environ.get("VALOHAI_MCP_PORT", "8765"))
         return cls(
-            valohai_url=environ.get("VALOHAI_URL", "https://app.valohai.com").rstrip("/"),
+            valohai_url=environ.get("VALOHAI_HOST", "https://app.valohai.com").rstrip("/"),
             public_url=environ.get("VALOHAI_MCP_PUBLIC_URL", f"http://{host}:{port}").rstrip("/"),
             host=host,
             port=port,

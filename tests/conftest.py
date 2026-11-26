@@ -7,14 +7,14 @@ from fastmcp.utilities.tests import ASGIServer, asgi_server
 from valohai_mcp.server import create_server
 from valohai_mcp.settings import Settings
 
-VALOHAI_URL = "https://valohai.test"
+VALOHAI_HOST = "https://valohai.test"
 VALID_TOKEN = "vhoat_valid"  # ruff: ignore[hardcoded-password-string]
 
 
 @pytest.fixture
 def valohai_api() -> Iterator[respx.MockRouter]:
     """The Valohai API, knowing one user whose token is `VALID_TOKEN`."""
-    with respx.mock(base_url=f"{VALOHAI_URL}/api/v0/", assert_all_called=False) as router:
+    with respx.mock(base_url=f"{VALOHAI_HOST}/api/v0/", assert_all_called=False) as router:
         router.get("users/me/", headers={"Authorization": f"Token {VALID_TOKEN}"}).respond(
             json={"id": 1, "username": "alice"},
         )
@@ -24,6 +24,6 @@ def valohai_api() -> Iterator[respx.MockRouter]:
 
 @pytest.fixture
 async def server(valohai_api: respx.MockRouter) -> AsyncIterator[ASGIServer]:
-    settings = Settings(valohai_url=VALOHAI_URL, public_url="http://127.0.0.1", host="127.0.0.1", port=0)
+    settings = Settings(valohai_url=VALOHAI_HOST, public_url="http://127.0.0.1", host="127.0.0.1", port=0)
     async with asgi_server(create_server(settings)) as running_server:
         yield running_server
