@@ -17,9 +17,13 @@ An MCP server for Valohai, built on FastMCP. It is a client of the public Valoha
 
 ## How a request flows
 
+In OAuth mode (the default):
+
 1. The MCP client sends a Valohai access token as `Authorization: Bearer …`.
 2. `ValohaiTokenVerifier` checks it with `GET /api/v0/users/me/`. Valohai tokens are opaque.
-3. A tool calls `get_request_api(valohai_url)` and gets a `ValohaiAPI` that uses the same token. The tool never sees more than the user can see, and a read-only token stays read-only.
+3. A tool calls `get_request_api(settings)` and gets a `ValohaiAPI` that uses the same token. The tool never sees more than the user can see, and a read-only token stays read-only.
+
+In token mode (`VALOHAI_TOKEN` is set), the server has no auth provider and the client sends no credentials. `get_request_api(settings)` returns a `ValohaiAPI` that uses `VALOHAI_TOKEN`, so every request acts as that token's user. Tools don't know which mode is on: `get_request_api` is the only place that decides.
 
 ## Conventions
 

@@ -11,6 +11,8 @@ class Settings:
     public_url: str
     host: str
     port: int
+    #: If set, every API call uses this token and clients don't authenticate (token mode).
+    valohai_token: str | None = None
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] = os.environ) -> Settings:
@@ -21,4 +23,6 @@ class Settings:
             public_url=environ.get("VALOHAI_MCP_PUBLIC_URL", f"http://{host}:{port}").rstrip("/"),
             host=host,
             port=port,
+            # an empty value means unset (OAuth mode)
+            valohai_token=environ.get("VALOHAI_TOKEN") or None,
         )

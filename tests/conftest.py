@@ -27,3 +27,17 @@ async def server(valohai_api: respx.MockRouter) -> AsyncIterator[ASGIServer]:
     settings = Settings(valohai_url=VALOHAI_HOST, public_url="http://127.0.0.1", host="127.0.0.1", port=0)
     async with asgi_server(create_server(settings), **http_options(settings)) as running_server:
         yield running_server
+
+
+@pytest.fixture
+async def token_server(valohai_api: respx.MockRouter) -> AsyncIterator[ASGIServer]:
+    """The server in token mode, with `VALID_TOKEN` as `VALOHAI_TOKEN`."""
+    settings = Settings(
+        valohai_url=VALOHAI_HOST,
+        valohai_token=VALID_TOKEN,
+        public_url="http://127.0.0.1",
+        host="127.0.0.1",
+        port=0,
+    )
+    async with asgi_server(create_server(settings), **http_options(settings)) as running_server:
+        yield running_server

@@ -15,8 +15,10 @@ Executions are runs of one step of a project's valohai.yaml.
 
 
 def create_server(settings: Settings) -> FastMCP:
-    mcp = FastMCP("Valohai", instructions=INSTRUCTIONS.strip(), auth=create_auth_provider(settings))
-    executions.register(mcp, valohai_url=settings.valohai_url)
+    # token mode: clients don't authenticate
+    auth = None if settings.valohai_token else create_auth_provider(settings)
+    mcp = FastMCP("Valohai", instructions=INSTRUCTIONS.strip(), auth=auth)
+    executions.register(mcp, settings=settings)
     prompts.register(mcp)
     return mcp
 

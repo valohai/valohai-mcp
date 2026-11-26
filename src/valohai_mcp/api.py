@@ -11,8 +11,9 @@ REQUEST_TIMEOUT_SECONDS = 30
 
 
 class ValohaiAPIError(ToolError):
-    def __init__(self, path: str, status_code: int, body: str) -> None:
-        super().__init__(f"Valohai API request GET {path} failed with HTTP {status_code}: {body}")
+    def __init__(self, path: str, status_code: int, body: str, hint: str | None = None) -> None:
+        message = f"Valohai API request GET {path} failed with HTTP {status_code}: {body}"
+        super().__init__(f"{message}\n{hint}" if hint else message)
         self.status_code = status_code
 
 
@@ -22,6 +23,8 @@ class ValohaiAPI:
 
     base_url: str
     token: str
+    #: Added to the error when Valohai rejects the token.
+    auth_error_hint: str | None = None
 
     async def get(self, path: str, params: QueryParams | None = None) -> JSONObject:
         async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT_SECONDS) as client:
@@ -31,5 +34,19 @@ class ValohaiAPI:
                 headers={"Authorization": f"Token {self.token}"},
             )
         if resp.status_code != 200:
-            raise ValohaiAPIError(path, resp.status_code, resp.text)
+            hint = self.auth_error_hint if error_code(resp) == "authentication_failed" else None
+            raise ValohaiAPIError(path, resp.status_code, resp.text, hint)
         return resp.json()
+
+
+def error_code(resp: httpx.Response) -> str | None:
+    """
+    The `code` of a Valohai API error, which tells a rejected token (`authentication_failed`) from a
+    permission refusal; both can be HTTP 403.
+    """
+    try:
+        body = resp.json()
+    except ValueError:
+        # an error page from a proxy or a crashed server isn't JSON
+        return None
+    return body.get("code") if isinstance(body, dict) else None

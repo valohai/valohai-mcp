@@ -36,9 +36,18 @@ def create_auth_provider(settings: Settings) -> RemoteAuthProvider:
     )
 
 
-def get_request_api(valohai_url: str) -> ValohaiAPI:
-    """The Valohai API, authenticated as the user of the current MCP request."""
+def get_request_api(settings: Settings) -> ValohaiAPI:
+    """
+    The Valohai API, authenticated as the user of the current MCP request:
+    the holder of `VALOHAI_TOKEN` in token mode, otherwise the OAuth caller.
+    """
+    if settings.valohai_token:
+        return ValohaiAPI(
+            settings.valohai_url,
+            settings.valohai_token,
+            auth_error_hint="Valohai rejected VALOHAI_TOKEN. Check the token the server was started with.",
+        )
     token = get_access_token()
     if token is None:
         raise RuntimeError("A tool was called without an authenticated request; the server must require auth")
-    return ValohaiAPI(valohai_url, token.token)
+    return ValohaiAPI(settings.valohai_url, token.token)

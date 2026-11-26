@@ -6,6 +6,7 @@ from fastmcp.exceptions import ToolError
 
 from valohai_mcp.api import JSONObject, JSONValue, QueryParams, ValohaiAPI
 from valohai_mcp.auth import get_request_api
+from valohai_mcp.settings import Settings
 
 LOG_TAIL_LINES = 150
 STATUS_LOG_LINES = 100
@@ -136,7 +137,7 @@ async def fetch_failure_details(api: ValohaiAPI, execution_id: str) -> FailureDe
     }
 
 
-def register(mcp: FastMCP, *, valohai_url: str) -> None:
+def register(mcp: FastMCP, *, settings: Settings) -> None:
     @mcp.tool
     async def list_failed_executions(
         only_mine: bool = True,
@@ -147,7 +148,7 @@ def register(mcp: FastMCP, *, valohai_url: str) -> None:
         List the most recent failed (status "error") executions, newest first.
         By default only the current user's executions. Use get_execution_failure_details on one to find out why it failed.
         """
-        api = get_request_api(valohai_url)
+        api = get_request_api(settings)
         return await fetch_failed_executions(api, only_mine=only_mine, project_id=project_id, limit=limit)
 
     @mcp.tool
@@ -158,7 +159,7 @@ def register(mcp: FastMCP, *, valohai_url: str) -> None:
         and the end of the stdout/stderr log.
         Without execution_id, uses the current user's latest failed execution.
         """
-        api = get_request_api(valohai_url)
+        api = get_request_api(settings)
         if execution_id is None:
             latest = await fetch_failed_executions(api, only_mine=True, project_id=None, limit=1)
             if not latest:
