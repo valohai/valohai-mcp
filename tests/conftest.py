@@ -4,7 +4,7 @@ import pytest
 import respx
 from fastmcp.utilities.tests import ASGIServer, asgi_server
 
-from valohai_mcp.server import create_server
+from valohai_mcp.server import create_server, http_options
 from valohai_mcp.settings import Settings
 
 VALOHAI_HOST = "https://valohai.test"
@@ -25,5 +25,5 @@ def valohai_api() -> Iterator[respx.MockRouter]:
 @pytest.fixture
 async def server(valohai_api: respx.MockRouter) -> AsyncIterator[ASGIServer]:
     settings = Settings(valohai_url=VALOHAI_HOST, public_url="http://127.0.0.1", host="127.0.0.1", port=0)
-    async with asgi_server(create_server(settings)) as running_server:
+    async with asgi_server(create_server(settings), **http_options(settings)) as running_server:
         yield running_server

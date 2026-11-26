@@ -1,4 +1,4 @@
-from valohai_mcp.server import create_server
+from valohai_mcp.server import create_server, http_options
 from valohai_mcp.settings import Settings
 
 
@@ -9,7 +9,7 @@ def main() -> None:
         raise SystemExit(
             "Not connecting to app.valohai.com yet. Set VALOHAI_HOST to another installation, e.g. http://localhost."
         )
-    create_server(settings).run(transport="http", host=settings.host, port=settings.port)
+    create_server(settings).run(transport="http", host=settings.host, port=settings.port, **http_options(settings))
 
 
 if __name__ == "__main__":
