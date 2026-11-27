@@ -32,6 +32,14 @@ class ExecutionSummary(TypedDict):
     web_url: str
 
 
+class ExecutionFilters(TypedDict, total=False):
+    """Query parameters of the executions endpoint that narrow the list; None means unset."""
+
+    project: str | None
+    status: ExecutionStatus | None
+    step: str | None
+
+
 class WhatRan(TypedDict):
     commit: str | None
     commit_description: str | None
@@ -86,8 +94,7 @@ async def fetch_executions(
     api: ValohaiAPI,
     *,
     only_mine: bool,
-    project_id: str | None,
-    status: ExecutionStatus | None,
+    filters: ExecutionFilters,
     limit: int,
 ) -> list[ExecutionSummary]:
     params: QueryParams = {
@@ -98,10 +105,12 @@ async def fetch_executions(
     if only_mine:
         me = await api.get("users/me/")
         params["creator"] = me["id"]
-    if project_id is not None:
-        params["project"] = project_id
-    if status is not None:
+    if (project := filters.get("project")) is not None:
+        params["project"] = project
+    if (status := filters.get("status")) is not None:
         params["status"] = status
+    if (step := filters.get("step")) is not None:
+        params["step"] = step
     body = await api.get("executions/", params)
     return [summarize_execution(e) for e in body["results"]]
 
@@ -148,6 +157,7 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         only_mine: bool = True,
         project_id: str | None = None,
         status: ExecutionStatus | None = None,
+        step: str | None = None,
         limit: int = 10,
     ) -> list[ExecutionSummary]:
         """
@@ -159,10 +169,16 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
             project_id: A project's ID (UUID); only executions in that project.
             status: Only executions in this status. "error" means failed; "incomplete" means not finished
                 (created, queued, started or stopping).
+            step: Only executions whose step name starts with this (case-sensitive); * is a wildcard, as in *eval*.
             limit: How many executions to return, at most 50.
         """
         api = get_request_api(settings)
-        return await fetch_executions(api, only_mine=only_mine, project_id=project_id, status=status, limit=limit)
+        return await fetch_executions(
+            api,
+            only_mine=only_mine,
+            filters={"project": project_id, "status": status, "step": step},
+            limit=limit,
+        )
 
     @mcp.tool
     async def get_execution_failure_details(execution_id: str | None = None) -> FailureDetails:
@@ -174,7 +190,7 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         """
         api = get_request_api(settings)
         if execution_id is None:
-            latest = await fetch_executions(api, only_mine=True, project_id=None, status="error", limit=1)
+            latest = await fetch_executions(api, only_mine=True, filters={"status": "error"}, limit=1)
             if not latest:
                 raise ToolError("You have no failed executions.")
             execution_id = latest[0]["id"]

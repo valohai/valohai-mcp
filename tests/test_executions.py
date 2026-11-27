@@ -79,6 +79,21 @@ async def test_list_executions(
     }
 
 
+async def test_list_executions_by_step(server: ASGIServer, valohai_api: respx.MockRouter):
+    list_route = valohai_api.get("executions/").respond(json={"next": None, "previous": None, "results": []})
+
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        await client.call_tool("list_executions", {"step": "train"})
+
+    assert dict(list_route.calls.last.request.url.params) == {
+        "ordering": "-ctime",
+        "limit": "10",
+        "no_count": "1",
+        "creator": "1",
+        "step": "train",
+    }
+
+
 async def test_latest_failure_details(server: ASGIServer, valohai_api: respx.MockRouter):
     list_route = valohai_api.get("executions/").respond(json={"next": None, "previous": None, "results": [EXECUTION]})
     valohai_api.get(f"executions/{EXECUTION_ID}/").respond(json=EXECUTION_DETAIL)
