@@ -1,3 +1,4 @@
+import pytest
 import respx
 from fastmcp.utilities.tests import ASGIServer
 
@@ -30,6 +31,52 @@ EXECUTION_DETAIL = {
     "parameters": {"device": "cuda"},
     "inputs": [{"name": "cifar10", "urls": ["https://example.com/cifar-10-python.tar.gz"]}],
 }
+
+
+@pytest.mark.parametrize(
+    ("tool_arguments", "expected_status_query"),
+    [
+        ({}, {}),
+        ({"status": "error"}, {"status": "error"}),
+    ],
+)
+async def test_list_executions(
+    server: ASGIServer,
+    valohai_api: respx.MockRouter,
+    tool_arguments: dict[str, str],
+    expected_status_query: dict[str, str],
+):
+    """List the user's own executions, newest first; with optional status filtering."""
+    list_route = valohai_api.get("executions/").respond(json={"next": None, "previous": None, "results": [EXECUTION]})
+
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        result = await client.call_tool("list_executions", tool_arguments)
+
+    assert dict(list_route.calls.last.request.url.params) == {
+        "ordering": "-ctime",
+        "limit": "10",
+        "no_count": "1",
+        "creator": "1",
+        **expected_status_query,
+    }
+    assert result.structured_content == {
+        "result": [
+            {
+                "id": EXECUTION_ID,
+                "counter": 4,
+                "title": "GPU check",
+                "step": "train",
+                "status": "error",
+                "status_detail": None,
+                "project": EXECUTION["project"],
+                "creator": "alice",
+                "created": "2026-11-10T08:18:15.688684Z",
+                "ended": "2026-11-10T08:18:26.085289Z",
+                "duration_seconds": 10.26,
+                "web_url": WEB_URL,
+            },
+        ],
+    }
 
 
 async def test_latest_failure_details(server: ASGIServer, valohai_api: respx.MockRouter):

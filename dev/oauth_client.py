@@ -23,8 +23,8 @@ async def main(scope: str) -> None:
     async with Client(MCP_URL, auth=auth) as client:
         print("tools:", [t.name for t in await client.list_tools()])
         print("prompts:", [p.name for p in await client.list_prompts()])
-        print("\n--- list_failed_executions ---")
-        print((await client.call_tool("list_failed_executions", {"limit": 3})).structured_content)
+        print("\n--- list_executions ---")
+        print((await client.call_tool("list_executions", {"limit": 3})).structured_content)
         print("\n--- get_execution_failure_details ---")
         print((await client.call_tool("get_execution_failure_details", {})).structured_content)
 

@@ -1,5 +1,5 @@
 import asyncio
-from typing import TypedDict
+from typing import Literal, TypedDict
 
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
@@ -12,6 +12,9 @@ LOG_TAIL_LINES = 150
 STATUS_LOG_LINES = 100
 MAX_LOG_LINE_LENGTH = 500
 MAX_LISTED_EXECUTIONS = 50
+
+# the API's status filter values; "incomplete" covers created, queued, started and stopping
+ExecutionStatus = Literal["created", "queued", "started", "stopping", "stopped", "error", "complete", "incomplete"]
 
 
 class ExecutionSummary(TypedDict):
@@ -79,15 +82,15 @@ def format_log_line(event: JSONObject) -> str:
     return f"{event['time']} [{event['stream']}] {message}"
 
 
-async def fetch_failed_executions(
+async def fetch_executions(
     api: ValohaiAPI,
     *,
     only_mine: bool,
     project_id: str | None,
+    status: ExecutionStatus | None,
     limit: int,
 ) -> list[ExecutionSummary]:
     params: QueryParams = {
-        "status": "error",
         "ordering": "-ctime",
         "limit": min(max(limit, 1), MAX_LISTED_EXECUTIONS),
         "no_count": 1,
@@ -97,6 +100,8 @@ async def fetch_failed_executions(
         params["creator"] = me["id"]
     if project_id is not None:
         params["project"] = project_id
+    if status is not None:
+        params["status"] = status
     body = await api.get("executions/", params)
     return [summarize_execution(e) for e in body["results"]]
 
@@ -139,17 +144,25 @@ async def fetch_failure_details(api: ValohaiAPI, execution_id: str) -> FailureDe
 
 def register(mcp: FastMCP, *, settings: Settings) -> None:
     @mcp.tool
-    async def list_failed_executions(
+    async def list_executions(
         only_mine: bool = True,
         project_id: str | None = None,
+        status: ExecutionStatus | None = None,
         limit: int = 10,
     ) -> list[ExecutionSummary]:
         """
-        List the most recent failed (status "error") executions, newest first.
-        By default only the current user's executions. Use get_execution_failure_details on one to find out why it failed.
+        List the most recent executions, newest first. By default only the current user's executions, in any
+        status and in any project they can access.
+
+        Args:
+            only_mine: Only executions the current user created.
+            project_id: A project's ID (UUID); only executions in that project.
+            status: Only executions in this status. "error" means failed; "incomplete" means not finished
+                (created, queued, started or stopping).
+            limit: How many executions to return, at most 50.
         """
         api = get_request_api(settings)
-        return await fetch_failed_executions(api, only_mine=only_mine, project_id=project_id, limit=limit)
+        return await fetch_executions(api, only_mine=only_mine, project_id=project_id, status=status, limit=limit)
 
     @mcp.tool
     async def get_execution_failure_details(execution_id: str | None = None) -> FailureDetails:
@@ -161,7 +174,7 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         """
         api = get_request_api(settings)
         if execution_id is None:
-            latest = await fetch_failed_executions(api, only_mine=True, project_id=None, limit=1)
+            latest = await fetch_executions(api, only_mine=True, project_id=None, status="error", limit=1)
             if not latest:
                 raise ToolError("You have no failed executions.")
             execution_id = latest[0]["id"]
