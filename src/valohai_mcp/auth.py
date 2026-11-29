@@ -1,11 +1,16 @@
 from fastmcp.server.auth import AccessToken, RemoteAuthProvider, TokenVerifier
 from fastmcp.server.dependencies import get_access_token
+from pydantic import AnyHttpUrl, ConfigDict, TypeAdapter
 
 from valohai_mcp.api import ValohaiAPI, ValohaiAPIError
 from valohai_mcp.settings import Settings
 
 #: `token:read` issues a read-only API token, `token` a full one (see Valohai's OIDC provider).
 SCOPES = ["token:read", "token"]
+
+#: Keeps `https://app.valohai.com` as is, as the MCP SDK's metadata model does. Plain `AnyHttpUrl` would add a
+#: trailing slash, and clients compare the authorization server URL to Valohai's issuer exactly (RFC 8414).
+_ISSUER_URL = TypeAdapter(AnyHttpUrl, config=ConfigDict(url_preserve_empty_path=True))
 
 
 class ValohaiTokenVerifier(TokenVerifier):
@@ -30,7 +35,7 @@ class ValohaiTokenVerifier(TokenVerifier):
 def create_auth_provider(settings: Settings) -> RemoteAuthProvider:
     return RemoteAuthProvider(
         token_verifier=ValohaiTokenVerifier(settings.valohai_url),
-        authorization_servers=[settings.valohai_url],
+        authorization_servers=[_ISSUER_URL.validate_python(settings.valohai_url)],
         base_url=settings.public_url,
         scopes_supported=SCOPES,
     )
