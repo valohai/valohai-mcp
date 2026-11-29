@@ -1,5 +1,6 @@
 import pytest
 import respx
+from fastmcp.exceptions import ToolError
 from fastmcp.utilities.tests import ASGIServer
 
 from tests.conftest import VALID_TOKEN
@@ -168,3 +169,66 @@ async def test_latest_failure_details(server: ASGIServer, valohai_api: respx.Moc
             "lines": ["2026-11-10T08:18:25.907000 [stderr] RuntimeError: Found no NVIDIA driver on your system."],
         },
     }
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        WEB_URL,
+        f"{WEB_URL}#log",  # the web app's tabs are URL fragments
+    ],
+)
+async def test_failure_details_by_url(server: ASGIServer, valohai_api: respx.MockRouter, url: str):
+    """The execution can be given as its URL."""
+    valohai_api.get(f"executions/{EXECUTION_ID}/").respond(json=EXECUTION_DETAIL)
+    valohai_api.get(f"executions/{EXECUTION_ID}/status-events/").respond(json={"total": 0, "status_events": []})
+    valohai_api.get(f"executions/{EXECUTION_ID}/alerts/").respond(json=[])
+    valohai_api.get(f"executions/{EXECUTION_ID}/events/").respond(
+        json={"total": 0, "limit": 150, "truncated": False, "events": []},
+    )
+
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        result = await client.call_tool("get_execution_failure_details", {"execution": url})
+
+    assert result.structured_content["execution"]["id"] == EXECUTION_ID
+
+
+@pytest.mark.parametrize("counter", ["#4", "4"])
+async def test_failure_details_by_counter(server: ASGIServer, valohai_api: respx.MockRouter, counter: str):
+    """The execution can be given as its counter in a project."""
+    # the API takes <project ID>:<counter> wherever it takes an execution's ID
+    execution = f"{EXECUTION['project']}:4"
+    valohai_api.get(f"executions/{execution}/").respond(json=EXECUTION_DETAIL)
+    valohai_api.get(f"executions/{execution}/status-events/").respond(json={"total": 0, "status_events": []})
+    valohai_api.get(f"executions/{execution}/alerts/").respond(json=[])
+    valohai_api.get(f"executions/{execution}/events/").respond(
+        json={"total": 0, "limit": 150, "truncated": False, "events": []},
+    )
+
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        result = await client.call_tool(
+            "get_execution_failure_details",
+            {"execution": counter, "project_id": EXECUTION["project"]},
+        )
+
+    assert result.structured_content["execution"]["id"] == EXECUTION_ID
+
+
+async def test_failure_details_counter_needs_project(server: ASGIServer, valohai_api: respx.MockRouter):
+    """Counters are numbered per project, so a counter without project_id is refused."""
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        with pytest.raises(ToolError) as error:
+            await client.call_tool("get_execution_failure_details", {"execution": "#4"})
+
+    assert "#4" in str(error.value), "the message names the reference"
+    assert "project_id" in str(error.value), "the message says what to pass with a counter"
+
+
+async def test_failure_details_unknown_reference(server: ASGIServer, valohai_api: respx.MockRouter):
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        with pytest.raises(ToolError) as error:
+            await client.call_tool("get_execution_failure_details", {"execution": "latest"})
+
+    message = str(error.value)
+    assert "latest" in message, "the message names the reference"
+    assert all(form in message for form in ("ID", "URL", "counter")), "the message lists the accepted forms"

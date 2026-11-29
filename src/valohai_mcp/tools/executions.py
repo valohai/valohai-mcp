@@ -1,5 +1,7 @@
 import asyncio
 from typing import Literal, TypedDict
+from urllib.parse import urlsplit
+from uuid import UUID
 
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
@@ -115,6 +117,43 @@ async def fetch_executions(
     return [summarize_execution(e) for e in body["results"]]
 
 
+def execution_id_from_reference(reference: str) -> str:
+    """The execution ID in an execution's ID or URL (…/execution/<id>/)."""
+    if "/execution/" in reference:
+        # the path only: the web app's tabs are URL fragments (#log)
+        return urlsplit(reference).path.split("/execution/")[1].strip("/")
+    try:
+        UUID(reference)
+    except ValueError:
+        raise ToolError(
+            f"{reference!r} doesn't refer to an execution. Give the execution's ID, its URL, or its counter "
+            "(#57) with project_id."
+        ) from None
+    return reference
+
+
+def counter_from_reference(reference: str) -> int | None:
+    """The counter in a counter reference (#57 or 57); None for any other reference."""
+    counter = reference.removeprefix("#")
+    return int(counter) if counter.isdigit() else None
+
+
+def api_execution_id(reference: str, project_id: str | None) -> str:
+    """How the API addresses the execution that an ID, URL or counter (#57 or 57, in project_id) refers to.
+
+    The API takes <project ID>:<counter> wherever it takes an execution's ID.
+    """
+    counter = counter_from_reference(reference)
+    if counter is None:
+        return execution_id_from_reference(reference)
+    if project_id is None:
+        raise ToolError(
+            f"Execution {reference} is a counter, and counters are numbered per project: pass the project's ID as "
+            "project_id, or give the execution's ID or URL instead."
+        )
+    return f"{project_id}:{counter}"
+
+
 async def fetch_failure_details(api: ValohaiAPI, execution_id: str) -> FailureDetails:
     detail, status_events, alerts, events = await asyncio.gather(
         api.get(f"executions/{execution_id}/"),
@@ -181,17 +220,24 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         )
 
     @mcp.tool
-    async def get_execution_failure_details(execution_id: str | None = None) -> FailureDetails:
+    async def get_execution_failure_details(
+        execution: str | None = None,
+        project_id: str | None = None,
+    ) -> FailureDetails:
         """
         Collect what is needed to explain why an execution failed: what was run (step, command, image,
         environment, parameters, inputs), the platform status log (setup, container exit code), alerts,
         and the end of the stdout/stderr log.
-        Without execution_id, uses the current user's latest failed execution.
+
+        Args:
+            execution: The execution's ID, URL or counter (#57 or 57). Without it, the current user's latest
+                failed execution.
+            project_id: The ID (UUID) of the project that a counter is in.
         """
         api = get_request_api(settings)
-        if execution_id is None:
+        if execution is None:
             latest = await fetch_executions(api, only_mine=True, filters={"status": "error"}, limit=1)
             if not latest:
                 raise ToolError("You have no failed executions.")
-            execution_id = latest[0]["id"]
-        return await fetch_failure_details(api, execution_id)
+            execution = latest[0]["id"]
+        return await fetch_failure_details(api, api_execution_id(execution, project_id))
