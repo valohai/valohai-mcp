@@ -2,6 +2,8 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from fastmcp import FastMCP
+from starlette.requests import Request
+from starlette.responses import PlainTextResponse
 
 from valohai_mcp import prompts
 from valohai_mcp.auth import create_auth_provider
@@ -20,6 +22,12 @@ def create_server(settings: Settings) -> FastMCP:
     mcp = FastMCP("Valohai", instructions=INSTRUCTIONS.strip(), auth=auth)
     executions.register(mcp, settings=settings)
     prompts.register(mcp)
+
+    @mcp.custom_route("/health", methods=["GET"])
+    async def health(request: Request) -> PlainTextResponse:  # ruff: ignore[unused-async]  # custom_route wants async
+        """Liveness check for probes."""
+        return PlainTextResponse("OK")
+
     return mcp
 
 
