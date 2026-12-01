@@ -8,9 +8,9 @@ setup:
     uv sync --active
     prek install
 
-# run the MCP server (configured with VALOHAI_* environment variables)
+# run the MCP server (configured with VALOHAI_* environment variables), restarting it when src/ changes
 serve:
-    uv run --active valohai-mcp
+    uv run --active watchfiles --filter python valohai-mcp src
 
 # run the OAuth dev client against a running server; scope is token:read or token
 dev-client scope="token:read":
