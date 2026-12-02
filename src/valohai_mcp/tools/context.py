@@ -119,6 +119,12 @@ def now() -> datetime:
     return datetime.now(UTC)
 
 
+def last_execution_time(project: JSONObject) -> datetime:
+    # the API leaves out last_execution_ctime for a project without executions; those sort last
+    ctime = project.get("last_execution_ctime")
+    return datetime.fromisoformat(ctime) if ctime else datetime.min.replace(tzinfo=UTC)
+
+
 def format_age(since: str, as_of: datetime) -> str:
     minutes = int((as_of - datetime.fromisoformat(since)).total_seconds() // 60)
     if minutes < 1:
@@ -316,8 +322,7 @@ async def fetch_account_context(api: ValohaiAPI, settings: Settings, as_of: date
             },
         ),
     )
-    # ISO 8601 times in UTC sort as strings; "" puts projects without executions last
-    most_recent = sorted(projects["results"], key=lambda p: p.get("last_execution_ctime") or "", reverse=True)
+    most_recent = sorted(projects["results"], key=last_execution_time, reverse=True)
     return {
         "as_of": as_of.isoformat(),
         "where": {"host": settings.valohai_url, "user": me["username"]},
@@ -356,7 +361,7 @@ async def fetch_project_context(api: ValohaiAPI, settings: Settings, reference: 
             *((t["ctime"], summarize_task(t, as_of)) for t in unfinished_tasks["results"]),
             *((p["ctime"], summarize_pipeline(p, as_of)) for p in unfinished_pipelines["results"]),
         ],
-        key=lambda created_and_work: created_and_work[0],
+        key=lambda created_and_work: datetime.fromisoformat(created_and_work[0]),
         reverse=True,
     )[:MAX_UNFINISHED]
     summary = project["execution_summary"]

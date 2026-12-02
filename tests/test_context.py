@@ -55,7 +55,7 @@ STARTED_TASK = {
     "title": "lr sweep",
     "status": "started",
     "creator_name": "ada",
-    "ctime": "2026-11-30T11:47:00Z",
+    "ctime": "2026-11-30T11:48:00.500000Z",  # fractional seconds: newer than the execution, though not as a string
     "urls": {"display": "https://valohai.test/p/acme/churn/task/0198c2a4-11d0-7a3e-8f21-6c0d9e4b7a15/"},
 }
 ENDED_PIPELINE = {
@@ -192,7 +192,7 @@ async def test_project_context(server: ASGIServer, valohai_api: respx.MockRouter
         "title": "lr sweep",
         "status": "started",
         "creator": "ada",
-        "age": "13 min",
+        "age": "11 min",
         "url": STARTED_TASK["urls"]["display"],
     }
     ended_pipeline = {
@@ -239,7 +239,7 @@ async def test_project_context(server: ASGIServer, valohai_api: respx.MockRouter
         },
         "activity": {
             "executions_by_status": {"total": 41, "queued": 1, "started": 2, "complete": 38},
-            "unfinished": {"shown": 2, "total": 4, "items": [started_execution, started_task]},
+            "unfinished": {"shown": 2, "total": 4, "items": [started_task, started_execution]},
             "newest_ended": {
                 "executions": {"shown": 0, "total": 38, "items": []},
                 "tasks": {"shown": 0, "total": 0, "items": []},
