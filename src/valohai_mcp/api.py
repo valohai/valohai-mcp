@@ -5,7 +5,7 @@ from fastmcp.exceptions import ToolError
 
 type JSONValue = dict[str, JSONValue] | list[JSONValue] | str | int | float | bool | None
 type JSONObject = dict[str, JSONValue]
-type QueryParams = dict[str, str | int]
+type QueryParams = dict[str, str | int | list[str]]  # a list repeats the parameter
 
 REQUEST_TIMEOUT_SECONDS = 30
 
