@@ -13,7 +13,12 @@ from valohai_mcp.settings import Settings
 LOG_TAIL_LINES = 150
 STATUS_LOG_LINES = 100
 MAX_LOG_LINE_LENGTH = 500
+MAX_ENVIRONMENT_DESCRIPTION_LENGTH = 200
 MAX_LISTED_EXECUTIONS = 50
+# runs fetched at a time when searching for "previous"; the API's step filter matches by prefix, so some may be
+# other steps
+PREVIOUS_SEARCH_PAGE_SIZE = 20
+PREVIOUS_SEARCH_MAX_PAGES = 3
 
 # the API's status filter values; "incomplete" covers created, queued, started and stopping
 ExecutionStatus = Literal["created", "queued", "started", "stopping", "stopped", "error", "complete", "incomplete"]
@@ -37,17 +42,23 @@ class ExecutionSummary(TypedDict):
 class ExecutionFilters(TypedDict, total=False):
     """Query parameters of the executions endpoint that narrow the list; None means unset."""
 
+    creator: int | None
     project: str | None
     status: ExecutionStatus | None
     step: str | None
+    ctime_before: str | None
 
 
 class WhatRan(TypedDict):
     commit: str | None
     commit_description: str | None
+    commit_url: str | None  # None for ad-hoc commits and Git hosts the API doesn't know
     image: str
     environment: str
-    environment_has_gpu: bool
+    environment_gpu_spec: str | None  # free text an admin enters, such as "4x V100"; None when blank
+    environment_description: str | None  # free text an admin enters, such as "4 cores, 16GB memory"; None when blank
+    environment_spot: bool  # spot instances can be interrupted
+    runtime_config: JSONValue  # resources and options the run asked for, such as Kubernetes devices or Slurm gpus
     command: str
     parameters: JSONValue
     inputs: JSONValue
@@ -56,6 +67,17 @@ class WhatRan(TypedDict):
 class LogTail(TypedDict):
     note: str
     lines: list[str]
+
+
+class ComparedExecution(TypedDict):
+    execution: ExecutionSummary
+    what_ran: WhatRan
+    price_usd: float  # an estimate while the execution runs
+
+
+class ExecutionComparison(TypedDict):
+    baseline: ComparedExecution
+    candidate: ComparedExecution
 
 
 class FailureDetails(TypedDict):
@@ -85,6 +107,11 @@ def summarize_execution(execution: JSONObject) -> ExecutionSummary:
     }
 
 
+def truncate(text: str, max_length: int) -> str:
+    """`text` cut to `max_length` characters, marked with [...] when cut."""
+    return f"{text[:max_length]} [...]" if len(text) > max_length else text
+
+
 def format_log_line(event: JSONObject) -> str:
     message = event["message"]
     if len(message) > MAX_LOG_LINE_LENGTH:
@@ -92,27 +119,35 @@ def format_log_line(event: JSONObject) -> str:
     return f"{event['time']} [{event['stream']}] {message}"
 
 
+async def fetch_current_user_id(api: ValohaiAPI) -> int:
+    me = await api.get("users/me/")
+    return me["id"]
+
+
 async def fetch_executions(
     api: ValohaiAPI,
     *,
-    only_mine: bool,
     filters: ExecutionFilters,
     limit: int,
+    offset: int = 0,
 ) -> list[ExecutionSummary]:
     params: QueryParams = {
         "ordering": "-ctime",
         "limit": min(max(limit, 1), MAX_LISTED_EXECUTIONS),
         "no_count": 1,
     }
-    if only_mine:
-        me = await api.get("users/me/")
-        params["creator"] = me["id"]
+    if offset:
+        params["offset"] = offset
+    if (creator := filters.get("creator")) is not None:
+        params["creator"] = creator
     if (project := filters.get("project")) is not None:
         params["project"] = project
     if (status := filters.get("status")) is not None:
         params["status"] = status
     if (step := filters.get("step")) is not None:
         params["step"] = step
+    if (ctime_before := filters.get("ctime_before")) is not None:
+        params["ctime_before"] = ctime_before
     body = await api.get("executions/", params)
     return [summarize_execution(e) for e in body["results"]]
 
@@ -154,6 +189,80 @@ def api_execution_id(reference: str, project_id: str | None) -> str:
     return f"{project_id}:{counter}"
 
 
+async def fetch_execution_id(
+    api: ValohaiAPI,
+    reference: str,
+    project_id: str | None,
+    *,
+    creator: int | None,
+) -> str:
+    """How the API addresses `reference`: "latest" (the newest execution), or any reference `api_execution_id` takes."""
+    if reference == "latest":
+        latest = await fetch_executions(api, filters={"creator": creator, "project": project_id}, limit=1)
+        if not latest:
+            raise ToolError('No executions to use as "latest".')
+        return latest[0]["id"]
+    return api_execution_id(reference, project_id)
+
+
+def find_previous(executions: list[ExecutionSummary], other: JSONObject) -> str | None:
+    """The ID of the first execution in `executions` other than `other` with exactly its step, or None."""
+    # the API's step filter matches by prefix, and ctime_before includes `other` itself
+    for execution in executions:
+        if execution["id"] != other["id"] and execution["step"] == other["step"]:
+            return execution["id"]
+    return None
+
+
+async def fetch_previous_execution_id(api: ValohaiAPI, other: JSONObject, *, creator: int | None) -> str:
+    """The execution before `other` (an execution's detail) in the same project and step, by `creator` if given."""
+    filters: ExecutionFilters = {
+        "creator": creator,
+        "project": other["project"]["id"],
+        "step": other["step"],
+        "ctime_before": other["ctime"],
+    }
+    for page in range(PREVIOUS_SEARCH_MAX_PAGES):
+        offset = page * PREVIOUS_SEARCH_PAGE_SIZE
+        executions = await fetch_executions(api, filters=filters, limit=PREVIOUS_SEARCH_PAGE_SIZE, offset=offset)
+        if (previous_id := find_previous(executions, other)) is not None:
+            return previous_id
+        if len(executions) < PREVIOUS_SEARCH_PAGE_SIZE:  # no more executions
+            raise ToolError(
+                f"No earlier execution of step {other['step']} than #{other['counter']} in this project, so there "
+                "is nothing to compare it with. Give the baseline explicitly."
+            )
+    searched = PREVIOUS_SEARCH_MAX_PAGES * PREVIOUS_SEARCH_PAGE_SIZE
+    raise ToolError(
+        f"No execution of step {other['step']} found among the {searched} runs before #{other['counter']}. "
+        f"Give the baseline execution explicitly."
+    )
+
+
+def describe_what_ran(detail: JSONObject) -> WhatRan:
+    """
+    What an execution ran, from its detail:
+    code, image, environment, runtime config, command, parameters and inputs.
+    """
+    commit = detail["commit"]
+    environment = detail["environment"]
+    interpolated_command = detail["interpolated_command"]  # None when the parameters can't be interpolated
+    return {
+        "commit": commit["identifier"] if commit is not None else None,
+        "commit_description": commit["description"] if commit is not None else None,
+        "commit_url": commit["public_url"] if commit is not None else None,
+        "image": detail["image"],
+        "environment": environment["name"],
+        "environment_gpu_spec": environment["gpu_spec"] or None,
+        "environment_description": truncate(environment["description"], MAX_ENVIRONMENT_DESCRIPTION_LENGTH) or None,
+        "environment_spot": environment["spot"],
+        "runtime_config": detail["runtime_config"],
+        "command": interpolated_command if interpolated_command is not None else detail["command"],
+        "parameters": detail["parameters"],
+        "inputs": detail["inputs"],
+    }
+
+
 async def fetch_failure_details(api: ValohaiAPI, execution_id: str) -> FailureDetails:
     detail, status_events, alerts, events = await asyncio.gather(
         api.get(f"executions/{execution_id}/"),
@@ -161,22 +270,10 @@ async def fetch_failure_details(api: ValohaiAPI, execution_id: str) -> FailureDe
         api.get(f"executions/{execution_id}/alerts/"),
         api.get(f"executions/{execution_id}/events/", {"limit": LOG_TAIL_LINES}),
     )
-    commit = detail["commit"]
-    environment = detail["environment"]
     log_events = events["events"]
-    interpolated_command = detail["interpolated_command"]  # None when the parameters can't be interpolated
     return {
         "execution": summarize_execution(detail),
-        "what_ran": {
-            "commit": commit["identifier"] if commit is not None else None,
-            "commit_description": commit["description"] if commit is not None else None,
-            "image": detail["image"],
-            "environment": environment["name"],
-            "environment_has_gpu": environment["has_gpu"],
-            "command": interpolated_command if interpolated_command is not None else detail["command"],
-            "parameters": detail["parameters"],
-            "inputs": detail["inputs"],
-        },
+        "what_ran": describe_what_ran(detail),
         "alerts": alerts,
         "status_log": [format_log_line(e) for e in status_events["status_events"]],
         "log_tail": {
@@ -212,10 +309,10 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
             limit: How many executions to return, at most 50.
         """
         api = get_request_api(settings)
+        creator = await fetch_current_user_id(api) if only_mine else None
         return await fetch_executions(
             api,
-            only_mine=only_mine,
-            filters={"project": project_id, "status": status, "step": step},
+            filters={"creator": creator, "project": project_id, "status": status, "step": step},
             limit=limit,
         )
 
@@ -225,9 +322,10 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         project_id: str | None = None,
     ) -> FailureDetails:
         """
-        Collect what is needed to explain why an execution failed: what was run (step, command, image,
-        environment, parameters, inputs), the platform status log (setup, container exit code), alerts,
-        and the end of the stdout/stderr log.
+        Collect what is needed to explain why an execution failed:
+        what was run (step, command, image, environment, runtime config, parameters, inputs),
+        the platform status log (setup, container exit code),
+        alerts, and the end of the stdout/stderr log.
 
         Args:
             execution: The execution's ID, URL or counter (#57 or 57). Without it, the current user's latest
@@ -236,8 +334,63 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         """
         api = get_request_api(settings)
         if execution is None:
-            latest = await fetch_executions(api, only_mine=True, filters={"status": "error"}, limit=1)
+            creator = await fetch_current_user_id(api)
+            latest = await fetch_executions(api, filters={"creator": creator, "status": "error"}, limit=1)
             if not latest:
                 raise ToolError("You have no failed executions.")
             execution = latest[0]["id"]
         return await fetch_failure_details(api, api_execution_id(execution, project_id))
+
+    @mcp.tool
+    async def compare_executions(
+        baseline: str = "previous",
+        candidate: str = "latest",
+        project_id: str | None = None,
+        only_mine: bool = True,
+    ) -> ExecutionComparison:
+        """
+        Compare two executions side by side:
+        for each, which execution it is (step, status, duration),
+        what it ran (commit, image, environment, runtime config, command, parameters and inputs)
+        and its price in USD (an estimate while it runs).
+        Without arguments, compares the current user's latest execution with the previous one.
+
+        Args:
+            baseline: The execution to compare against: its ID, URL or counter (#57 or 57), "latest" for the
+                newest execution, or "previous" for the execution before the candidate in the same project and
+                step.
+            candidate: The execution to compare: its ID, URL or counter, or "latest".
+            project_id: The ID (UUID) of the project that a counter is in.
+            only_mine: Whether "latest" and "previous" count only the current user's executions.
+        """
+        api = get_request_api(settings)
+        # "latest" and "previous" share the current user; other references don't need it
+        relative = baseline in {"latest", "previous"} or candidate == "latest"
+        creator = await fetch_current_user_id(api) if only_mine and relative else None
+        if baseline == "previous":
+            # the baseline depends on the candidate, so they're fetched one after the other
+            candidate_id = await fetch_execution_id(api, candidate, project_id, creator=creator)
+            candidate_detail = await api.get(f"executions/{candidate_id}/")
+            baseline_id = await fetch_previous_execution_id(api, candidate_detail, creator=creator)
+            baseline_detail = await api.get(f"executions/{baseline_id}/")
+        else:
+            baseline_id, candidate_id = await asyncio.gather(
+                fetch_execution_id(api, baseline, project_id, creator=creator),
+                fetch_execution_id(api, candidate, project_id, creator=creator),
+            )
+            baseline_detail, candidate_detail = await asyncio.gather(
+                api.get(f"executions/{baseline_id}/"),
+                api.get(f"executions/{candidate_id}/"),
+            )
+        return {
+            "baseline": {
+                "execution": summarize_execution(baseline_detail),
+                "what_ran": describe_what_ran(baseline_detail),
+                "price_usd": baseline_detail["price"],
+            },
+            "candidate": {
+                "execution": summarize_execution(candidate_detail),
+                "what_ran": describe_what_ran(candidate_detail),
+                "price_usd": candidate_detail["price"],
+            },
+        }

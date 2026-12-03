@@ -1,9 +1,11 @@
+import httpx
 import pytest
 import respx
 from fastmcp.exceptions import ToolError
 from fastmcp.utilities.tests import ASGIServer
 
 from tests.conftest import VALID_TOKEN
+from valohai_mcp.tools.executions import PREVIOUS_SEARCH_MAX_PAGES, PREVIOUS_SEARCH_PAGE_SIZE
 
 EXECUTION_ID = "01a1c489-5007-5aec-d38e-8f0d2d843605"
 WEB_URL = f"https://valohai.test/p/alice/gpu-test/execution/{EXECUTION_ID}/"
@@ -24,13 +26,21 @@ EXECUTION = {
 EXECUTION_DETAIL = {
     **EXECUTION,
     "project": {"id": EXECUTION["project"], "name": "gpu-test"},
-    "commit": {"identifier": "4601587", "description": "heads/main-0-g4601587"},
+    "commit": {"identifier": "4601587", "description": "heads/main-0-g4601587", "public_url": None},
     "image": "pytorch/pytorch:2.14.1-cuda12.6-cudnn9-runtime",
-    "environment": {"name": "CPU machine", "has_gpu": False},
+    "environment": {
+        "name": "CPU machine",
+        "description": "4 cores, 16GB memory, 50GB storage",
+        "has_gpu": False,
+        "gpu_spec": "",
+        "spot": False,
+    },
     "command": "python train.py {parameters}",
     "interpolated_command": "python train.py --device=cuda",
     "parameters": {"device": "cuda"},
     "inputs": [{"name": "cifar10", "urls": ["https://example.com/cifar-10-python.tar.gz"]}],
+    "price": 0.0,
+    "runtime_config": {"autorestart": False, "ignore_purged_datums": False},
 }
 
 
@@ -155,9 +165,13 @@ async def test_latest_failure_details(server: ASGIServer, valohai_api: respx.Moc
         "what_ran": {
             "commit": "4601587",
             "commit_description": "heads/main-0-g4601587",
+            "commit_url": None,
             "image": "pytorch/pytorch:2.14.1-cuda12.6-cudnn9-runtime",
             "environment": "CPU machine",
-            "environment_has_gpu": False,
+            "environment_gpu_spec": None,
+            "environment_description": "4 cores, 16GB memory, 50GB storage",
+            "environment_spot": False,
+            "runtime_config": {"autorestart": False, "ignore_purged_datums": False},
             "command": "python train.py --device=cuda",
             "parameters": {"device": "cuda"},
             "inputs": [{"name": "cifar10", "urls": ["https://example.com/cifar-10-python.tar.gz"]}],
@@ -232,3 +246,304 @@ async def test_failure_details_unknown_reference(server: ASGIServer, valohai_api
     message = str(error.value)
     assert "latest" in message, "the message names the reference"
     assert all(form in message for form in ("ID", "URL", "counter")), "the message lists the accepted forms"
+
+
+BASELINE_ID = "01a1c4a2-2c8e-7b51-9d3f-0e6b2a7c4d10"
+CANDIDATE_ID = "01a1c4b7-91f0-7c2e-8a45-6d3e1f2b9c88"
+# as the executions list gives them
+BASELINE = {**EXECUTION, "id": BASELINE_ID, "counter": 5}
+CANDIDATE = {**EXECUTION, "id": CANDIDATE_ID, "counter": 6}
+
+
+def mock_detail(valohai_api: respx.MockRouter, execution: dict, *, path_id: str | None = None, **fields) -> None:
+    """Mock the detail of `execution` (a list entry), at its ID or at `path_id`, with `fields` changed."""
+    detail = {**EXECUTION_DETAIL, "id": execution["id"], "counter": execution["counter"], **fields}
+    valohai_api.get(f"executions/{path_id or execution['id']}/").respond(json=detail)
+
+
+def mock_list(valohai_api: respx.MockRouter, *executions: dict) -> respx.Route:
+    """Mock the executions list, newest first."""
+    return valohai_api.get("executions/").respond(json={"next": None, "previous": None, "results": list(executions)})
+
+
+async def test_compare_executions(server: ASGIServer, valohai_api: respx.MockRouter):
+    """Each execution side by side: which one it is and what it ran."""
+    mock_detail(valohai_api, BASELINE, parameters={"learning_rate": 0.01})
+    mock_detail(valohai_api, CANDIDATE, parameters={"learning_rate": 0.001})
+
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        result = await client.call_tool("compare_executions", {"baseline": BASELINE_ID, "candidate": CANDIDATE_ID})
+
+    baseline, candidate = result.structured_content["baseline"], result.structured_content["candidate"]
+    assert baseline["execution"]["counter"] == 5
+    assert baseline["what_ran"]["parameters"] == {"learning_rate": 0.01}
+    assert candidate["execution"]["counter"] == 6
+    assert candidate["what_ran"]["parameters"] == {"learning_rate": 0.001}
+
+
+async def test_compare_price(server: ASGIServer, valohai_api: respx.MockRouter):
+    """Each side includes what the execution cost."""
+    mock_detail(valohai_api, BASELINE, price=0.42)
+    mock_detail(valohai_api, CANDIDATE, price=1.5)
+
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        result = await client.call_tool("compare_executions", {"baseline": BASELINE_ID, "candidate": CANDIDATE_ID})
+
+    assert result.structured_content["baseline"]["price_usd"] == pytest.approx(0.42)
+    assert result.structured_content["candidate"]["price_usd"] == pytest.approx(1.5)
+
+
+async def test_compare_commit_links(server: ASGIServer, valohai_api: respx.MockRouter):
+    """A commit on a known Git host has a link; the API gives none for ad-hoc commits and unknown hosts."""
+    commit_url = "https://github.com/alice/gpu-test/commit/4601587"
+    mock_detail(valohai_api, BASELINE, commit={**EXECUTION_DETAIL["commit"], "public_url": commit_url})
+    mock_detail(valohai_api, CANDIDATE)
+
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        result = await client.call_tool("compare_executions", {"baseline": BASELINE_ID, "candidate": CANDIDATE_ID})
+
+    assert result.structured_content["baseline"]["what_ran"]["commit_url"] == commit_url
+    assert result.structured_content["candidate"]["what_ran"]["commit_url"] is None
+
+
+async def test_compare_gpu_spec(server: ASGIServer, valohai_api: respx.MockRouter):
+    """Each side includes its environment's GPU spec as an admin entered it; none when blank."""
+    gpu_spec = "1x GPU - NVIDIA T4 Tensor Core (16GB)"  # from staging
+    environment = {
+        **EXECUTION_DETAIL["environment"],
+        "name": "Staging AWS eu-west-1 g4dn.xlarge",
+        "has_gpu": True,
+        "gpu_spec": gpu_spec,
+    }
+    mock_detail(valohai_api, BASELINE, environment=environment)
+    mock_detail(valohai_api, CANDIDATE)
+
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        result = await client.call_tool("compare_executions", {"baseline": BASELINE_ID, "candidate": CANDIDATE_ID})
+
+    assert result.structured_content["baseline"]["what_ran"]["environment_gpu_spec"] == gpu_spec
+    assert result.structured_content["candidate"]["what_ran"]["environment_gpu_spec"] is None
+
+
+async def test_compare_runtime_config(server: ASGIServer, valohai_api: respx.MockRouter):
+    """Each side includes what its run asked for at runtime, such as GPUs on Kubernetes."""
+    # from Valohai's own API tests, trimmed
+    runtime_config = {
+        "kubernetes": {
+            "containers": {
+                "workload": {
+                    "resources": {"limits": {"cpu": 4, "memory": 256, "devices": {"nvidia.com/gpu": 4}}},
+                },
+            },
+        },
+    }
+    mock_detail(valohai_api, BASELINE, runtime_config=runtime_config)
+    mock_detail(valohai_api, CANDIDATE)
+
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        result = await client.call_tool("compare_executions", {"baseline": BASELINE_ID, "candidate": CANDIDATE_ID})
+
+    assert result.structured_content["baseline"]["what_ran"]["runtime_config"] == runtime_config
+
+
+async def test_compare_with_latest(server: ASGIServer, valohai_api: respx.MockRouter):
+    """`latest` is the current user's newest execution, in any project."""
+    list_route = mock_list(valohai_api, CANDIDATE)
+    mock_detail(valohai_api, BASELINE)
+    mock_detail(valohai_api, CANDIDATE)
+
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        result = await client.call_tool("compare_executions", {"baseline": BASELINE_ID, "candidate": "latest"})
+
+    assert dict(list_route.calls.last.request.url.params) == {
+        "ordering": "-ctime",
+        "limit": "1",
+        "no_count": "1",
+        "creator": "1",
+    }
+    assert result.structured_content["candidate"]["execution"]["counter"] == 6
+
+
+async def test_compare_by_url_and_counter(server: ASGIServer, valohai_api: respx.MockRouter):
+    """Each side takes the same references as get_execution_failure_details."""
+    mock_detail(valohai_api, BASELINE)
+    mock_detail(valohai_api, CANDIDATE, path_id=f"{EXECUTION['project']}:6")
+
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        result = await client.call_tool(
+            "compare_executions",
+            {
+                "baseline": f"https://valohai.test/p/alice/gpu-test/execution/{BASELINE_ID}/",
+                "candidate": "#6",
+                "project_id": EXECUTION["project"],
+            },
+        )
+
+    assert result.structured_content["baseline"]["execution"]["counter"] == 5
+    assert result.structured_content["candidate"]["execution"]["counter"] == 6
+
+
+async def test_compare_with_latest_in_project(server: ASGIServer, valohai_api: respx.MockRouter):
+    """With project_id, `latest` is the current user's newest execution in that project."""
+    list_route = mock_list(valohai_api, CANDIDATE)
+    mock_detail(valohai_api, BASELINE)
+    mock_detail(valohai_api, CANDIDATE)
+
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        await client.call_tool(
+            "compare_executions",
+            {"baseline": BASELINE_ID, "candidate": "latest", "project_id": EXECUTION["project"]},
+        )
+
+    assert list_route.calls.last.request.url.params["project"] == EXECUTION["project"]
+
+
+async def test_compare_with_previous(server: ASGIServer, valohai_api: respx.MockRouter):
+    """`previous` is the current user's execution before the other one, in the same project and step."""
+    mock_detail(valohai_api, CANDIDATE)
+    list_route = mock_list(
+        valohai_api,
+        # the API's step filter matches by prefix, and ctime_before includes the execution itself
+        CANDIDATE,
+        {**EXECUTION, "id": "01a1c4b0-0000-7000-8000-000000000000", "counter": 7, "step": "train-large"},
+        BASELINE,
+    )
+    mock_detail(valohai_api, BASELINE)
+
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        result = await client.call_tool("compare_executions", {"baseline": "previous", "candidate": CANDIDATE_ID})
+
+    query = list_route.calls.last.request.url.params
+    assert (query["creator"], query["project"], query["step"], query["ctime_before"]) == (
+        "1",
+        EXECUTION["project"],
+        "train",
+        EXECUTION["ctime"],
+    )
+    assert result.structured_content["baseline"]["execution"]["counter"] == 5
+
+
+async def test_compare_with_previous_on_a_later_page(server: ASGIServer, valohai_api: respx.MockRouter):
+    """When newer runs of prefix-matching steps fill a page, the search for `previous` goes on to the next one."""
+    # the step filter "train" also matches train-large; a page's worth of newer train-large runs push #5 to the
+    # second page
+    train_large = {**EXECUTION, "id": "01a1c4b0-0000-7000-8000-000000000000", "step": "train-large"}
+    pages_by_offset = {
+        "0": [
+            CANDIDATE,
+            *[train_large] * (PREVIOUS_SEARCH_PAGE_SIZE - 1)
+        ],
+        str(PREVIOUS_SEARCH_PAGE_SIZE): [BASELINE]
+    }  # fmt: skip
+    list_route = valohai_api.get("executions/").mock(
+        side_effect=lambda request: httpx.Response(
+            200,
+            json={"next": None, "previous": None, "results": pages_by_offset[request.url.params.get("offset", "0")]},
+        ),
+    )
+    mock_detail(valohai_api, CANDIDATE)
+    mock_detail(valohai_api, BASELINE)
+
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        result = await client.call_tool("compare_executions", {"baseline": "previous", "candidate": CANDIDATE_ID})
+
+    assert list_route.call_count == 2, "the second page is fetched"
+    assert result.structured_content["baseline"]["execution"]["counter"] == 5
+
+
+async def test_compare_with_previous_beyond_the_search_ceiling(server: ASGIServer, valohai_api: respx.MockRouter):
+    """The search for `previous` stops after a few full pages, and says it stopped rather than found nothing."""
+    page_size = PREVIOUS_SEARCH_PAGE_SIZE
+    nr_of_executions_to_search = PREVIOUS_SEARCH_MAX_PAGES * page_size
+
+    train_large = {**EXECUTION, "id": "01a1c4b0-0000-7000-8000-000000000000", "step": "train-large"}
+    first_page = [CANDIDATE, *[train_large] * (page_size - 1)]
+    full_page = [train_large] * page_size
+
+    # fill max nr of pages with newer train-large runs, so #5 is never reached
+    pages_by_offset = {"0": first_page}
+    for offset in range(page_size, nr_of_executions_to_search, page_size):
+        pages_by_offset[str(offset)] = full_page
+    pages_by_offset[str(nr_of_executions_to_search)] = [BASELINE]  # past the ceiling, so never fetched
+
+    list_route = valohai_api.get("executions/").mock(
+        side_effect=lambda request: httpx.Response(
+            200,
+            json={"next": None, "previous": None, "results": pages_by_offset[request.url.params.get("offset", "0")]},
+        ),
+    )
+    mock_detail(valohai_api, CANDIDATE)
+
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        with pytest.raises(ToolError) as error:
+            await client.call_tool("compare_executions", {"baseline": "previous", "candidate": CANDIDATE_ID})
+
+    assert list_route.call_count == PREVIOUS_SEARCH_MAX_PAGES, "the search stops at the ceiling"
+    assert str(nr_of_executions_to_search) in str(error.value), "the message says how many runs were searched"
+
+
+async def test_compare_anyones_executions(server: ASGIServer, valohai_api: respx.MockRouter):
+    """With only_mine=False, `latest` and `previous` look at everyone's executions."""
+    list_route = mock_list(valohai_api, CANDIDATE, BASELINE)
+    mock_detail(valohai_api, BASELINE)
+    mock_detail(valohai_api, CANDIDATE)
+
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        await client.call_tool(
+            "compare_executions",
+            {"baseline": "previous", "candidate": "latest", "only_mine": False},
+        )
+
+    assert list_route.call_count == 2, "both latest and previous are looked up"
+    assert all("creator" not in call.request.url.params for call in list_route.calls), "no creator filter"
+
+
+async def test_compare_by_default(server: ASGIServer, valohai_api: respx.MockRouter):
+    """Without arguments, the user's latest execution is compared with the previous one."""
+    mock_list(valohai_api, CANDIDATE, BASELINE)
+    mock_detail(valohai_api, BASELINE)
+    mock_detail(valohai_api, CANDIDATE)
+
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        result = await client.call_tool("compare_executions", {})
+
+    assert result.structured_content["baseline"]["execution"]["counter"] == 5
+    assert result.structured_content["candidate"]["execution"]["counter"] == 6
+
+
+async def test_compare_fetches_current_user_once(token_server: ASGIServer, valohai_api: respx.MockRouter):
+    """`latest` and `previous` both filter by the current user, who is fetched only once.
+
+    In token mode no request is spent on authenticating the client, so every users/me/ request is the tool's own.
+    """
+    mock_list(valohai_api, CANDIDATE, BASELINE)
+    mock_detail(valohai_api, BASELINE)
+    mock_detail(valohai_api, CANDIDATE)
+
+    async with token_server.client() as client:
+        await client.call_tool("compare_executions", {})
+
+    assert sum(call.request.url.path.endswith("/users/me/") for call in valohai_api.calls) == 1
+
+
+async def test_compare_without_previous(server: ASGIServer, valohai_api: respx.MockRouter):
+    mock_detail(valohai_api, CANDIDATE)
+    mock_list(valohai_api, CANDIDATE)
+
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        with pytest.raises(ToolError) as error:
+            await client.call_tool("compare_executions", {"candidate": CANDIDATE_ID})
+
+    message = str(error.value)
+    assert "#6" in message, "the message names the candidate"
+    assert "train" in message, "the message names the step"
+
+
+async def test_compare_without_latest(server: ASGIServer, valohai_api: respx.MockRouter):
+    mock_list(valohai_api)
+
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        with pytest.raises(ToolError) as error:
+            await client.call_tool("compare_executions", {"baseline": BASELINE_ID})
+
+    assert "latest" in str(error.value), "the message names the reference"
