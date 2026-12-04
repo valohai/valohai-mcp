@@ -1,3 +1,5 @@
+import asyncio
+
 import httpx
 import pytest
 import respx
@@ -6,6 +8,7 @@ from fastmcp.utilities.tests import ASGIServer
 
 from tests.conftest import VALID_TOKEN
 from tests.test_projects import AUTH, PROJECT_A, PROJECT_B, REMOTE, SHA, project
+from valohai_mcp.tools import project_creation
 
 SETTINGS = {
     "name": "trainer",
@@ -157,6 +160,47 @@ async def test_private_ssh_link_rejected_before_fetch(token_server: ASGIServer, 
         "message": "Repository link: HTTP 400 (private_key_required). Configure remote access in repository settings, "
         "then fetch. Check any approved overrides; do not recreate the project.",
     }
+
+
+async def test_concurrent_confirmed_creates_use_one_remote_lock(
+    token_server: ASGIServer, linked: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    linking, second_entered = asyncio.Event(), asyncio.Event()
+    validated = project_creation._validated
+
+    def observe_validation(settings):
+        if settings["name"] == "other":
+            second_entered.set()
+        return validated(settings)
+
+    async def finish_link(request):
+        linking.set()
+        await second_entered.wait()
+        return httpx.Response(200, json={"id": 7})
+
+    def repositories(request):
+        rows = [{"project": PROJECT, "url": REMOTE}] if linked["link"].call_count else []
+        return httpx.Response(200, json={"next": "more" if rows else None, "results": rows})
+
+    monkeypatch.setattr(project_creation, "_validated", observe_validation)
+    linked["repositories"].mock(side_effect=repositories)
+    linked["link"].mock(side_effect=finish_link)
+    linked.post(FETCH).respond(202, json={"id": PROJECT_B})
+    linked.get(f"repository-fetches/{PROJECT_B}/").respond(json={"status": "running"})
+    second = {**CREATE, "settings": {**SETTINGS, "name": "other"}}
+    async with (
+        token_server.client() as first_client,
+        token_server.client() as second_client,
+        asyncio.timeout(5),
+        asyncio.TaskGroup() as group,
+    ):
+        first = group.create_task(first_client.call_tool("create_project", CREATE))
+        await linking.wait()
+        with pytest.raises(ToolError, match="PROJECT_REMOTE_EXISTS"):
+            await second_client.call_tool("create_project", second)
+    result = first.result().structured_content
+    assert (result["project_id"], result["fetch_status"], result["next"]) == (PROJECT_A, "pending", "check_repository")
+    assert linked["create"].call_count == linked["link"].call_count == 1
 
 
 @pytest.mark.parametrize(

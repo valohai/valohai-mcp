@@ -1,6 +1,8 @@
+import asyncio
 import logging
 from typing import Literal, NotRequired, TypedDict
 from uuid import UUID
+from weakref import WeakValueDictionary
 
 import httpx
 from fastmcp import FastMCP
@@ -232,6 +234,7 @@ async def _ensure_remote_absent(api: ValohaiAPI, git_remote_url: str) -> None:
 
 def register(mcp: FastMCP, *, settings: Settings) -> None:
     server_settings = settings
+    remote_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
     @mcp.tool
     async def create_project(
@@ -260,25 +263,27 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
                 "next": "confirm",
                 "message": "Would create the project, link the remote, apply the selected defaults and fetch. No changes made.",
             }
-        await _ensure_remote_absent(api, settings["git_remote_url"])
-        project = await _create(api, settings)
-        result = CreateProjectResult(
-            status="created_needs_attention",
-            settings=settings,
-            message="",
-            next="check_repository",
-            project_id=project["id"],
-            project_link_command=f"vh project link {project['id']}",
-            fetch_status="not_started",
-            config_status="unknown",
-        )
-        links = _safe_links(api, project)
-        if links is None:
-            logger.warning("Project created without usable UI link metadata")
-        else:
-            result["display_url"], result["repository_settings_url"] = links
-        await _configure_project(api, project, result)
-        created_name = project.get("name")
-        if isinstance(created_name, str) and created_name != settings["name"]:
-            result["created_name"] = created_name
-        return result
+        identity = normalize_remote(settings["git_remote_url"]).identity
+        async with remote_locks.setdefault(identity, asyncio.Lock()):
+            await _ensure_remote_absent(api, settings["git_remote_url"])
+            project = await _create(api, settings)
+            result = CreateProjectResult(
+                status="created_needs_attention",
+                settings=settings,
+                message="",
+                next="check_repository",
+                project_id=project["id"],
+                project_link_command=f"vh project link {project['id']}",
+                fetch_status="not_started",
+                config_status="unknown",
+            )
+            links = _safe_links(api, project)
+            if links is None:
+                logger.warning("Project created without usable UI link metadata")
+            else:
+                result["display_url"], result["repository_settings_url"] = links
+            await _configure_project(api, project, result)
+            created_name = project.get("name")
+            if isinstance(created_name, str) and created_name != settings["name"]:
+                result["created_name"] = created_name
+            return result
