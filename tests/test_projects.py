@@ -129,3 +129,30 @@ async def test_suggest_settings_prefers_repository_namespace(server: ASGIServer,
             "environment_variables": "Set names and values manually: the proposal does not request or copy project environment variables.",
         },
     }
+
+
+@pytest.mark.parametrize(("choices", "owner"), [(["acme/ml"], "acme/ml"), (["acme/ml", "acme/data"], None)])
+async def test_unlinked_remote_proposal_requires_approval_to_write(
+    server: ASGIServer, valohai_api: respx.MockRouter, choices: list[str], owner: str | None
+):
+    valohai_api.get("projects/").respond(json={"results": []})
+    valohai_api.get("projects/ownership_options/", params={"full": 1}).respond(
+        json={"choices": [{"type": "team", "name": team} for team in choices]}
+    )
+    valohai_api.get("repositories/").respond(json={"results": [], "next": None})
+    async with server.client(headers=AUTH) as client:
+        with pytest.raises(ToolError, match="PROJECT_NOT_FOUND"):
+            await client.call_tool("find_project", {"git_remote_url": REMOTE})
+        proposal = (await client.call_tool("suggest_project_settings", {"git_remote_url": REMOTE})).structured_content
+        assert proposal["settings"]["owner"] == owner
+        edited = {**proposal["settings"], "owner": "acme/ml", "name": "trainer-demo"}
+        preview = await client.call_tool("create_project", {"settings": edited})
+        with pytest.raises(ToolError, match="NOT_CONFIRMED"):
+            await client.call_tool("create_project", {"settings": edited, "dry_run": False})
+    assert all(call.request.method == "GET" for call in valohai_api.calls)
+    assert preview.structured_content == {
+        "status": "planned",
+        "settings": edited,
+        "next": "confirm",
+        "message": "Would create the project, link the remote, apply the selected defaults and fetch. No changes made.",
+    }

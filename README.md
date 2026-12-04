@@ -78,6 +78,7 @@ The server refuses requests whose `Host` isn't localhost or the host of `VALOHAI
 | `compare_executions`            | tool   | Two executions side by side (by default the user's latest and the previous one of its step): what each is, what it ran and its price           |
 | `find_project`                  | tool   | Find accessible projects linked to an SSH or HTTPS Git remote, or search by project name                                                       |
 | `suggest_project_settings`      | tool   | Propose an owner and defaults from the ten newest accessible projects, with reasons                                                            |
+| `create_project`                | tool   | Preview creation, or create the approved project, connect its remote and verify the fetch                                                      |
 | `explain_latest_failure`        | prompt | "Find my latest failed execution and explain what happened"                                                                                    |
 
 ## How it works
