@@ -413,6 +413,22 @@ async def test_compare_metrics_capped(server: ASGIServer, valohai_api: respx.Moc
     assert baseline["metrics_left_out"] == 0
 
 
+async def test_compare_named_metrics(server: ASGIServer, valohai_api: respx.MockRouter):
+    """Naming metrics returns only those, for example to fetch metrics past the cap."""
+    cumulative_metadata = {"loss": 0.1495, "val_loss": 0.9561, "accuracy": 0.9413}
+    mock_detail(valohai_api, BASELINE, cumulative_metadata=cumulative_metadata)
+    mock_detail(valohai_api, CANDIDATE)
+    arguments = {"baseline": BASELINE_ID, "candidate": CANDIDATE_ID, "metric_keys": ["val_loss", "accuracy"]}
+
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        result = await client.call_tool("compare_executions", arguments)
+
+    assert result.structured_content["baseline"]["metrics"] == {
+        "val_loss": {"final": 0.9561, "min": 0.9561, "max": 0.9561},
+        "accuracy": {"final": 0.9413, "min": 0.9413, "max": 0.9413},
+    }
+
+
 async def test_compare_with_latest(server: ASGIServer, valohai_api: respx.MockRouter):
     """`latest` is the current user's newest execution, in any project."""
     list_route = mock_list(valohai_api, CANDIDATE)

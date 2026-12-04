@@ -277,9 +277,11 @@ def is_number(value: JSONValue) -> bool:
     return isinstance(value, int | float) and not isinstance(value, bool)
 
 
-def summarize_metrics(detail: JSONObject, stream: list[JSONObject]) -> tuple[dict[str, Metric], int, int]:
+def summarize_metrics(
+    detail: JSONObject, stream: list[JSONObject], keys: list[str] | None
+) -> tuple[dict[str, Metric], int, int]:
     """
-    Summarize an execution's numeric metrics, from its detail and its metadata stream.
+    Summarize an execution's numeric metrics, from its detail and its metadata stream; only `keys` if given.
 
     Returns:
         A tuple of:
@@ -290,7 +292,9 @@ def summarize_metrics(detail: JSONObject, stream: list[JSONObject]) -> tuple[dic
     """
     cumulative_metadata = detail["cumulative_metadata"] or {}  # None before the execution prints any metadata
     # _time is when the metadata was printed, not a metric
-    metadata = {key: value for key, value in cumulative_metadata.items() if key != "_time"}
+    metadata = {
+        key: value for key, value in cumulative_metadata.items() if key != "_time" and (keys is None or key in keys)
+    }
     finals = {key: value for key, value in metadata.items() if is_number(value)}
     kept = list(finals.items())[:MAX_METRICS]
     metrics: dict[str, Metric] = {}
@@ -385,6 +389,7 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         candidate: str = "latest",
         project_id: str | None = None,
         only_mine: bool = True,
+        metric_keys: list[str] | None = None,
     ) -> ExecutionComparison:
         """
         Compare two executions side by side:
@@ -402,6 +407,8 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
             candidate: The execution to compare: its ID, URL or counter, or "latest".
             project_id: The ID (UUID) of the project that a counter is in.
             only_mine: Whether "latest" and "previous" count only the current user's executions.
+            metric_keys: The names of the metrics to return, for example when metrics_omitted isn't zero and a
+                needed metric is missing. Default: all, up to the cap.
         """
         api = get_request_api(settings)
         # "latest" and "previous" share the current user; other references don't need it
@@ -431,10 +438,10 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
                 api.get(f"executions/{candidate_id}/metadata/"),
             )
         baseline_metrics, baseline_metrics_left_out, baseline_metrics_omitted = summarize_metrics(
-            baseline_detail, baseline_stream
+            baseline_detail, baseline_stream, metric_keys
         )
         candidate_metrics, candidate_metrics_left_out, candidate_metrics_omitted = summarize_metrics(
-            candidate_detail, candidate_stream
+            candidate_detail, candidate_stream, metric_keys
         )
         return {
             "baseline": {
