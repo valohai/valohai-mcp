@@ -4,6 +4,7 @@ import respx
 from fastmcp.exceptions import ToolError
 from fastmcp.utilities.tests import ASGIServer
 
+from tests.conftest import VALID_TOKEN
 from tests.test_projects import AUTH, PROJECT_A, PROJECT_B, REMOTE, SHA, project
 
 SETTINGS = {
@@ -23,12 +24,30 @@ HANDOFF = {
     "project_link_command": f"vh project link {PROJECT_A}",
 }
 ATTENTION = {**HANDOFF, "status": "created_needs_attention", "next": "check_repository"}
+FETCH = f"projects/{PROJECT_A}/fetch/"
+COMMITS = {"project": PROJECT_A, "repository": 7, "commit_ref": "main", "limit": 2}
 
 
 @pytest.fixture
 def unlinked(valohai_api: respx.MockRouter) -> respx.MockRouter:
     valohai_api.get("repositories/", name="repositories").respond(json={"results": [], "next": None})
     return valohai_api
+
+
+@pytest.fixture
+def linked(unlinked: respx.MockRouter) -> respx.MockRouter:
+    unlinked.post(
+        "projects/",
+        json={"name": "trainer", "owner": "acme"},
+        headers={"Authorization": f"Token {VALID_TOKEN}"},
+        name="create",
+    ).respond(201, json=PROJECT)
+    repo = {"url": REMOTE, "ref": "main", "yaml_path": "valohai.yaml"}
+    unlinked.patch("repositories/7/", json=repo, name="link").respond(json={"id": 7})
+    unlinked.patch(f"project-settings/{PROJECT_A}/", json={"default_environment": PROJECT_B}, name="defaults").respond(
+        json={}
+    )
+    return unlinked
 
 
 @pytest.mark.parametrize(
@@ -50,6 +69,68 @@ async def test_create_refuses_unsafe_or_ambiguous_remote(
         with pytest.raises(ToolError, match=error):
             await client.call_tool("create_project", {**CREATE, "settings": {**SETTINGS, "git_remote_url": remote}})
     assert all(call.request.method == "GET" for call in valohai_api.calls)
+
+
+@pytest.mark.parametrize("overrides_applied", [True, False])
+async def test_oauth_create_verifies_supplied_commit_from_project_scoped_detail(
+    server: ASGIServer, linked: respx.MockRouter, overrides_applied: bool
+):
+    if not overrides_applied:
+        linked["defaults"].respond(403, json={"code": "permission_denied"})
+    # Repository setup can already have started a fetch; poll it instead.
+    linked.post(FETCH, json={"repository": 7, "wait": 20}).respond(409, json={"fetch_id": PROJECT_B})
+    linked.get(f"repository-fetches/{PROJECT_B}/").respond(json={"status": "complete", "errors": []})
+    # No commits/ list route: a long branch history must not be used to pick a revision.
+    linked.get(f"commits/{SHA}/", params={"project": PROJECT_A, "include": "config"}).respond(
+        json={"repository": 7, "has_config": True, "config": [{"step": {"name": "train"}}], "ref_names": ["main"]}
+    )
+    async with server.client(headers=AUTH) as client:
+        result = await client.call_tool("create_project", CREATE)
+    assert linked["defaults"].called
+    assert result.structured_content == {
+        **HANDOFF,
+        "settings": CREATE["settings"],
+        "status": "created" if overrides_applied else "created_needs_attention",
+        "next": "list_steps" if overrides_applied else "check_settings",
+        "fetch_status": "complete",
+        "config_status": "verified",
+        "commit": SHA,
+        "message": "Configuration found on main."
+        + (
+            ""
+            if overrides_applied
+            else " Approved defaults: HTTP 403 (permission_denied). Check project settings before running."
+        ),
+    }
+
+
+@pytest.mark.parametrize(
+    ("branch_heads", "refs", "expected"),
+    [
+        (None, ["release"], ("unknown", "verify_revision", None)),
+        ([SHA, "2" * 40], None, ("unknown", "verify_revision", None)),
+        ([SHA], ["main"], ("no_steps", "check_configuration", SHA)),
+    ],
+)
+async def test_unrunnable_revision_keeps_project(
+    token_server: ASGIServer, linked: respx.MockRouter, branch_heads, refs, expected
+):
+    settings = CREATE["settings"] if branch_heads is None else SETTINGS
+    linked.post(FETCH).respond(json={"errors": []})
+    if branch_heads is not None:
+        linked.get("commits/", params__contains=COMMITS).respond(
+            json={"results": [{"identifier": sha} for sha in branch_heads]}
+        )
+    if refs:
+        linked.get(f"commits/{SHA}/", params={"project": PROJECT_A, "include": "config"}).respond(
+            json={"repository": 7, "has_config": True, "config": [{"pipeline": {"name": "build"}}], "ref_names": refs}
+        )
+    async with token_server.client() as client:
+        result = (await client.call_tool("create_project", {**CREATE, "settings": settings})).structured_content
+    assert result["project_id"] == PROJECT_A
+    assert result["status"] == "created_needs_attention"
+    assert result["fetch_status"] == "complete"
+    assert (result["config_status"], result["next"], result.get("commit")) == expected
 
 
 async def test_private_ssh_link_rejected_before_fetch(token_server: ASGIServer, unlinked: respx.MockRouter):

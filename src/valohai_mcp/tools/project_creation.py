@@ -22,12 +22,15 @@ from valohai_mcp.tools.projects import (
 logger = logging.getLogger(__name__)
 
 FETCH_WAIT_SECONDS = 20
+ConfigStatus = Literal["verified", "missing", "no_steps", "unknown"]
 FetchStatus = Literal["not_started", "failed", "pending", "complete", "completed_with_errors", "unknown"]
-NextAction = Literal["confirm", "check_repository", "verify_revision"]
+NextAction = Literal[
+    "confirm", "list_steps", "check_repository", "check_settings", "check_configuration", "verify_revision"
+]
 
 
 class CreateProjectResult(TypedDict):
-    status: Literal["planned", "created_needs_attention"]
+    status: Literal["planned", "created", "created_needs_attention"]
     settings: CreationSettings
     message: str
     next: NextAction
@@ -37,7 +40,8 @@ class CreateProjectResult(TypedDict):
     repository_settings_url: NotRequired[str]
     project_link_command: NotRequired[str]
     fetch_status: NotRequired[FetchStatus]
-    config_status: NotRequired[Literal["unknown"]]
+    config_status: NotRequired[ConfigStatus]
+    commit: NotRequired[str]
 
 
 def _validated(settings: CreationSettings) -> CreationSettings:
@@ -113,9 +117,32 @@ async def _fetch(api: ValohaiAPI, project: str, repository: int) -> FetchStatus:
     return "completed_with_errors" if body["errors"] else "complete"
 
 
-async def _check_fetch(api: ValohaiAPI, repository: int, result: CreateProjectResult) -> None:
+async def _revision(
+    api: ValohaiAPI, project: str, repository: int, branch: str, commit: str | None
+) -> tuple[str, ConfigStatus] | None:
+    if commit is None:
+        # Without a client-verified SHA, a ref matching historical commits is ambiguous.
+        params = {"project": project, "repository": repository, "adhoc": "false", "commit_ref": branch, "limit": 2}
+        commits = (await api.get("commits/", params))["results"]
+        if len(commits) != 1:
+            return None
+        commit = commits[0]["identifier"]
+    detail = await api.get(f"commits/{commit}/", {"project": project, "include": "config"})
+    if detail["repository"] != repository or branch not in detail["ref_names"]:
+        return None
+    if not detail["has_config"]:
+        return commit, "missing"
+    # A config can define only endpoints or pipelines. Do not send its contents to the client.
+    if not isinstance(detail["config"], list):
+        return None
+    steps = (entry.get("step") for entry in detail["config"] if isinstance(entry, dict))
+    return commit, "verified" if any(isinstance(step, dict) and step.get("name") for step in steps) else "no_steps"
+
+
+async def _check_fetch_and_revision(api: ValohaiAPI, repository: int, result: CreateProjectResult) -> None:
+    project_id, settings = result["project_id"], result["settings"]
     try:
-        status = await _fetch(api, result["project_id"], repository)
+        status = await _fetch(api, project_id, repository)
     except (ValohaiAPIError, httpx.RequestError, ValueError, KeyError, TypeError) as error:
         rejected = isinstance(error, ValohaiAPIError) and error.method == "POST" and error.status_code == 400
         result["fetch_status"] = "failed" if rejected else "unknown"
@@ -129,7 +156,29 @@ async def _check_fetch(api: ValohaiAPI, repository: int, result: CreateProjectRe
         return
 
     result["next"] = "verify_revision"
-    result["message"] = "Repository fetched. Verify the remote default branch and its head before running."
+    branch = settings.get("default_branch")
+    if branch is None:
+        result["message"] = "Repository fetched. Verify the remote default branch and its head before running."
+        return
+    try:
+        revision = await _revision(api, project_id, repository, branch, settings.get("default_commit"))
+    except (ValohaiAPIError, httpx.RequestError, ValueError, KeyError, TypeError) as error:
+        result["message"] = (
+            f"Repository fetched. Revision verification: {_failure_detail(error)}. Check the selected ref."
+        )
+        return
+    if revision is None:
+        result["message"] = "Repository fetched. Verify the selected ref in repository settings."
+        return
+    result["commit"], config = revision
+    result["config_status"] = config
+    if config == "verified":
+        result["status"], result["next"] = "created", "list_steps"
+        result["message"] = f"Configuration found on {branch}."
+    else:
+        result["next"] = "check_configuration"
+        reason = "No usable valohai.yaml" if config == "missing" else "No steps defined"
+        result["message"] = f"{reason} on {branch}. Push a step in valohai.yaml and fetch again."
 
 
 async def _configure_project(api: ValohaiAPI, project: JSONObject, result: CreateProjectResult) -> None:
@@ -157,9 +206,11 @@ async def _configure_project(api: ValohaiAPI, project: JSONObject, result: Creat
             await api.patch(f"project-settings/{project_id}/", overrides)
         except (ValohaiAPIError, httpx.RequestError) as error:
             warning = f" Approved defaults: {_failure_detail(error)}. Check project settings before running."
-    await _check_fetch(api, repository, result)
+    await _check_fetch_and_revision(api, repository, result)
     if warning:
         result["message"] += warning
+        if result["status"] == "created":
+            result["status"], result["next"] = "created_needs_attention", "check_settings"
 
 
 def _safe_links(api: ValohaiAPI, project: JSONObject) -> tuple[str, str] | None:
@@ -192,7 +243,7 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         Get explicit approval for creation even after a preview.
         To create, pass the approved settings, confirmed=true and dry_run=false. Requires full token scope
         and the owner's create permission. Returns the project ID, fetch outcome, optional local link command
-        and next action.
+        and next action. A verified commit is for listing steps, not approval to run them.
         Continue with the returned ID even on partial failure; do not retry creation.
         """
         settings = _validated(settings)
