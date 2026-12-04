@@ -224,14 +224,16 @@ async def find_matching_projects(
     path = "repositories/" if remote else "projects/"
     folded_name = name.casefold() if name is not None else None
     matches: dict[str, ProjectMatch] = {}
-    possible_match = False
+    uncertain_ids: set[str] = set()
     scanned = 0
+    reason = None
     for _ in range(MAX_SCAN_PAGES):
         page = await api.get(path, {"limit": SCAN_PAGE_SIZE, "no_count": 1, "offset": scanned})
         rows = page["results"]
         for row in rows:
             match, possible = _match_row(api, row, remote, folded_name)
-            possible_match = possible_match or possible
+            if possible:
+                uncertain_ids.add(row["project"]["id"])
             if match is None:
                 continue
             matches[match["id"]] = match
@@ -239,18 +241,17 @@ async def find_matching_projects(
                 return [match]
         scanned += len(rows)
         if page["next"] is None:
-            if possible_match and not matches:
-                raise ToolError(
-                    "PROJECT_SEARCH_INCOMPLETE: A stored SSH path or .git alias could refer to this repository. "
-                    "Verify the existing project with get_context using its "
-                    "owner/name, project ID or project UI URL before creating a project."
-                )
-            return list(matches.values())
+            if uncertain_ids.issubset(matches):
+                return list(matches.values())
+            reason = "A stored SSH path or .git alias could refer to this repository."
+            break
         if not rows:
             break
+    if reason is None:
+        reason = f"stopped after {scanned} entries."
     known = ", ".join(f"{m['owner']}/{m['name']} ({m['id']})" for m in list(matches.values())[:MAX_REPORTED_CANDIDATES])
     raise ToolError(
-        f"PROJECT_SEARCH_INCOMPLETE: stopped after {scanned} entries."
+        f"PROJECT_SEARCH_INCOMPLETE: {reason}"
         + (f" Known matches (up to {MAX_REPORTED_CANDIDATES}): {known}." if known else "")
         + " Verify with get_context using an owner/name, project ID or UI URL; do not create a project."
     )

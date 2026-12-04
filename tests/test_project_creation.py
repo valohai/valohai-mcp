@@ -68,7 +68,9 @@ async def test_create_refuses_unsafe_or_ambiguous_remote(
     token_server: ASGIServer, valohai_api: respx.MockRouter, remote: str | None, stored: str | None, error: str
 ):
     if stored:
-        valohai_api.get("repositories/").respond(json={"results": [{"url": stored}], "next": None})
+        valohai_api.get("repositories/").respond(
+            json={"results": [{"project": {"id": PROJECT_A}, "url": stored}], "next": None}
+        )
     async with token_server.client() as client:
         with pytest.raises(ToolError, match=error):
             await client.call_tool("create_project", {**CREATE, "settings": {**SETTINGS, "git_remote_url": remote}})

@@ -73,6 +73,20 @@ async def test_find_project_reads_pages_and_reports_truncated_candidates(
     assert f"acme/trainer ({PROJECT_A})" in message
 
 
+async def test_find_project_only_blocks_on_another_possible_project(server: ASGIServer, valohai_api: respx.MockRouter):
+    remote = "ssh://git@git.example.com/team/trainer.git"
+    exact = {"project": project(PROJECT_A, "acme"), "url": remote}
+    alias = {"url": "git@git.example.com:team/trainer.git", "project": {"id": PROJECT_A}}
+    repos = valohai_api.get("repositories/").respond(json={"results": [exact, alias], "next": None})
+    async with server.client(headers=AUTH) as client:
+        result = await client.call_tool("find_project", {"git_remote_url": remote})
+        assert [match["id"] for match in result.structured_content["result"]] == [PROJECT_A]
+
+        repos.respond(json={"results": [{**alias, "project": {"id": PROJECT_B}}, exact], "next": None})
+        with pytest.raises(ToolError, match=rf"PROJECT_SEARCH_INCOMPLETE:.*{PROJECT_A}"):
+            await client.call_tool("find_project", {"git_remote_url": remote})
+
+
 async def test_suggest_settings_prefers_repository_namespace(server: ASGIServer, valohai_api: respx.MockRouter):
     projects = [project("p1", "alice"), project("p2", "alice"), project("p3", "acme")]
     valohai_api.get("projects/", params={"ordering": "-ctime", "limit": 10, "no_count": 1}).respond(
