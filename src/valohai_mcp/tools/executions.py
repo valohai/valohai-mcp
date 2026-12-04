@@ -69,10 +69,18 @@ class LogTail(TypedDict):
     lines: list[str]
 
 
+class Metric(TypedDict):
+    final: float
+    min: float
+    max: float
+
+
 class ComparedExecution(TypedDict):
     execution: ExecutionSummary
     what_ran: WhatRan
     price_usd: float  # an estimate while the execution runs
+    metrics: dict[str, Metric]
+    metrics_left_out: int
 
 
 class ExecutionComparison(TypedDict):
@@ -263,6 +271,27 @@ def describe_what_ran(detail: JSONObject) -> WhatRan:
     }
 
 
+def is_number(value: JSONValue) -> bool:
+    return isinstance(value, int | float) and not isinstance(value, bool)
+
+
+def summarize_metrics(detail: JSONObject, stream: list[JSONObject]) -> tuple[dict[str, Metric], int]:
+    """
+    Each numeric metric's final value, from an execution's detail, and its min and max over the metadata stream,
+    and how many other metadata keys were left out.
+    """
+    cumulative_metadata = detail["cumulative_metadata"] or {}  # None before the execution prints any metadata
+    # _time is when the metadata was printed, not a metric
+    metadata = {key: value for key, value in cumulative_metadata.items() if key != "_time"}
+    metrics: dict[str, Metric] = {}
+    for key, final in metadata.items():
+        if is_number(final):
+            # the final value counts too, in case the stream was read before the detail
+            values = [final, *(line[key] for line in stream if is_number(line.get(key)))]
+            metrics[key] = {"final": final, "min": min(values), "max": max(values)}
+    return metrics, len(metadata) - len(metrics)
+
+
 async def fetch_failure_details(api: ValohaiAPI, execution_id: str) -> FailureDetails:
     detail, status_events, alerts, events = await asyncio.gather(
         api.get(f"executions/{execution_id}/"),
@@ -352,7 +381,8 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         Compare two executions side by side:
         for each, which execution it is (step, status, duration),
         what it ran (commit, image, environment, runtime config, command, parameters and inputs)
-        and its price in USD (an estimate while it runs).
+        its price in USD (an estimate while it runs),
+        and its numeric metrics: each one's final value, min and max (metrics_left_out counts other metadata keys).
         Without arguments, compares the current user's latest execution with the previous one.
 
         Args:
@@ -370,27 +400,41 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         if baseline == "previous":
             # the baseline depends on the candidate, so they're fetched one after the other
             candidate_id = await fetch_execution_id(api, candidate, project_id, creator=creator)
-            candidate_detail = await api.get(f"executions/{candidate_id}/")
+            candidate_detail, candidate_stream = await asyncio.gather(
+                api.get(f"executions/{candidate_id}/"),
+                api.get(f"executions/{candidate_id}/metadata/"),
+            )
             baseline_id = await fetch_previous_execution_id(api, candidate_detail, creator=creator)
-            baseline_detail = await api.get(f"executions/{baseline_id}/")
+            baseline_detail, baseline_stream = await asyncio.gather(
+                api.get(f"executions/{baseline_id}/"),
+                api.get(f"executions/{baseline_id}/metadata/"),
+            )
         else:
             baseline_id, candidate_id = await asyncio.gather(
                 fetch_execution_id(api, baseline, project_id, creator=creator),
                 fetch_execution_id(api, candidate, project_id, creator=creator),
             )
-            baseline_detail, candidate_detail = await asyncio.gather(
+            baseline_detail, candidate_detail, baseline_stream, candidate_stream = await asyncio.gather(
                 api.get(f"executions/{baseline_id}/"),
                 api.get(f"executions/{candidate_id}/"),
+                api.get(f"executions/{baseline_id}/metadata/"),
+                api.get(f"executions/{candidate_id}/metadata/"),
             )
+        baseline_metrics, baseline_metrics_left_out = summarize_metrics(baseline_detail, baseline_stream)
+        candidate_metrics, candidate_metrics_left_out = summarize_metrics(candidate_detail, candidate_stream)
         return {
             "baseline": {
                 "execution": summarize_execution(baseline_detail),
                 "what_ran": describe_what_ran(baseline_detail),
                 "price_usd": baseline_detail["price"],
+                "metrics": baseline_metrics,
+                "metrics_left_out": baseline_metrics_left_out,
             },
             "candidate": {
                 "execution": summarize_execution(candidate_detail),
                 "what_ran": describe_what_ran(candidate_detail),
                 "price_usd": candidate_detail["price"],
+                "metrics": candidate_metrics,
+                "metrics_left_out": candidate_metrics_left_out,
             },
         }

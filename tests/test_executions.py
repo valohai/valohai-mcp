@@ -41,6 +41,7 @@ EXECUTION_DETAIL = {
     "inputs": [{"name": "cifar10", "urls": ["https://example.com/cifar-10-python.tar.gz"]}],
     "price": 0.0,
     "runtime_config": {"autorestart": False, "ignore_purged_datums": False},
+    "cumulative_metadata": None,
 }
 
 
@@ -255,10 +256,21 @@ BASELINE = {**EXECUTION, "id": BASELINE_ID, "counter": 5}
 CANDIDATE = {**EXECUTION, "id": CANDIDATE_ID, "counter": 6}
 
 
-def mock_detail(valohai_api: respx.MockRouter, execution: dict, *, path_id: str | None = None, **fields) -> None:
-    """Mock the detail of `execution` (a list entry), at its ID or at `path_id`, with `fields` changed."""
+def mock_detail(
+    valohai_api: respx.MockRouter,
+    execution: dict,
+    *,
+    path_id: str | None = None,
+    metadata: list[dict] | None = None,
+    **fields,
+) -> None:
+    """
+    Mock the detail of `execution` (a list entry), at its ID or at `path_id`, with `fields` changed,
+    and its metadata stream (empty by default).
+    """
     detail = {**EXECUTION_DETAIL, "id": execution["id"], "counter": execution["counter"], **fields}
     valohai_api.get(f"executions/{path_id or execution['id']}/").respond(json=detail)
+    valohai_api.get(f"executions/{path_id or execution['id']}/metadata/").respond(json=metadata or [])
 
 
 def mock_list(valohai_api: respx.MockRouter, *executions: dict) -> respx.Route:
@@ -344,6 +356,43 @@ async def test_compare_runtime_config(server: ASGIServer, valohai_api: respx.Moc
         result = await client.call_tool("compare_executions", {"baseline": BASELINE_ID, "candidate": CANDIDATE_ID})
 
     assert result.structured_content["baseline"]["what_ran"]["runtime_config"] == runtime_config
+
+
+async def test_compare_final_metrics(server: ASGIServer, valohai_api: respx.MockRouter):
+    """Each side includes the final value of each numeric metric, and how many other metadata keys were left out."""
+    # from a local test run, trimmed
+    cumulative_metadata = {"loss": 0.1495, "_time": 1796376882.174846, "model": "tiny-cnn", "early_stopped": False}
+    mock_detail(valohai_api, BASELINE, cumulative_metadata=cumulative_metadata)
+    mock_detail(valohai_api, CANDIDATE)
+
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        result = await client.call_tool("compare_executions", {"baseline": BASELINE_ID, "candidate": CANDIDATE_ID})
+
+    baseline, candidate = result.structured_content["baseline"], result.structured_content["candidate"]
+    assert baseline["metrics"] == {"loss": {"final": 0.1495, "min": 0.1495, "max": 0.1495}}
+    assert baseline["metrics_left_out"] == 2
+    assert candidate["metrics"] == {}
+    assert candidate["metrics_left_out"] == 0
+
+
+async def test_compare_metric_ranges(server: ASGIServer, valohai_api: respx.MockRouter):
+    """Each metric includes its min and max over the execution, which can differ from its final value."""
+    # from a local test run, trimmed to three epochs of one metric
+    metadata = [
+        {"val_loss": 1.6567, "_time": "2026-12-04T09:34:42.239000"},
+        {"val_loss": 0.7136, "_time": "2026-12-04T09:34:42.239000"},
+        {"val_loss": 0.9561, "_time": "2026-12-04T09:34:42.239000"},
+    ]
+    cumulative_metadata = {"val_loss": 0.9561, "_time": 1796376882.174846}
+    mock_detail(valohai_api, BASELINE, cumulative_metadata=cumulative_metadata, metadata=metadata)
+    mock_detail(valohai_api, CANDIDATE)
+
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        result = await client.call_tool("compare_executions", {"baseline": BASELINE_ID, "candidate": CANDIDATE_ID})
+
+    assert result.structured_content["baseline"]["metrics"] == {
+        "val_loss": {"final": 0.9561, "min": 0.7136, "max": 1.6567},
+    }
 
 
 async def test_compare_with_latest(server: ASGIServer, valohai_api: respx.MockRouter):
