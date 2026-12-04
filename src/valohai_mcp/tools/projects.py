@@ -114,10 +114,14 @@ def _stored_remote(url: str) -> NormalizedRemote | None:
         return None
 
 
+def _git_suffix_variant(left: str, right: str) -> bool:
+    return left + ".git" == right or right + ".git" == left
+
+
 def _git_suffix_ambiguous(candidate: NormalizedRemote, remote: NormalizedRemote) -> bool:
     if candidate.git_suffix_aliases or remote.git_suffix_aliases:
         return False
-    return candidate.identity + ".git" == remote.identity or remote.identity + ".git" == candidate.identity
+    return _git_suffix_variant(candidate.identity, remote.identity)
 
 
 def _ssh_home_user_ambiguous(candidate: NormalizedRemote, remote: NormalizedRemote) -> bool:
@@ -126,10 +130,10 @@ def _ssh_home_user_ambiguous(candidate: NormalizedRemote, remote: NormalizedRemo
         return False
     left, right = urlsplit(candidate.identity), urlsplit(remote.identity)
     return (
-        left.path == right.path
-        and left.path.startswith("/~/")
+        left.path.startswith("/~/")
         and (left.hostname, left.port) == (right.hostname, right.port)
         and (left.username is None) != (right.username is None)
+        and (left.path == right.path or (not remote.git_suffix_aliases and _git_suffix_variant(left.path, right.path)))
     )
 
 

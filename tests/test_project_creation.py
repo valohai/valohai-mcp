@@ -60,6 +60,7 @@ def linked(unlinked: respx.MockRouter) -> respx.MockRouter:
         ("https://user@github.com/Acme/Trainer", None, "credentials"),
         ("git@git.example.com:repos/trainer.git", None, "PROJECT_REMOTE_AMBIGUOUS"),
         ("ssh://alice@git.example.com/~/trainer.git", "ssh://git.example.com/~/trainer.git", "SEARCH_INCOMPLETE"),
+        ("ssh://alice@git.example.com/~/trainer", "ssh://git.example.com/~/trainer.git", "SEARCH_INCOMPLETE"),
         ("ssh://git.example.com/trainer", "ssh://git.example.com/trainer.git", "SEARCH_INCOMPLETE"),
     ],
 )
