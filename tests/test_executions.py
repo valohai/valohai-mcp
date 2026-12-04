@@ -1,3 +1,5 @@
+from unittest import mock
+
 import httpx
 import pytest
 import respx
@@ -5,6 +7,7 @@ from fastmcp.exceptions import ToolError
 from fastmcp.utilities.tests import ASGIServer
 
 from tests.conftest import VALID_TOKEN
+from valohai_mcp.tools import executions
 from valohai_mcp.tools.executions import PREVIOUS_SEARCH_MAX_PAGES, PREVIOUS_SEARCH_PAGE_SIZE
 
 EXECUTION_ID = "01a1c489-5007-5aec-d38e-8f0d2d843605"
@@ -393,6 +396,21 @@ async def test_compare_metric_ranges(server: ASGIServer, valohai_api: respx.Mock
     assert result.structured_content["baseline"]["metrics"] == {
         "val_loss": {"final": 0.9561, "min": 0.7136, "max": 1.6567},
     }
+
+
+async def test_compare_metrics_capped(server: ASGIServer, valohai_api: respx.MockRouter):
+    """Metrics past the cap are left out and counted apart from the keys without numeric values."""
+    mock_detail(valohai_api, BASELINE, cumulative_metadata={"loss": 0.1495, "val_loss": 0.9561})
+    mock_detail(valohai_api, CANDIDATE)
+
+    with mock.patch.object(executions, "MAX_METRICS", 1):
+        async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+            result = await client.call_tool("compare_executions", {"baseline": BASELINE_ID, "candidate": CANDIDATE_ID})
+
+    baseline = result.structured_content["baseline"]
+    assert baseline["metrics"] == {"loss": {"final": 0.1495, "min": 0.1495, "max": 0.1495}}
+    assert baseline["metrics_omitted"] == 1
+    assert baseline["metrics_left_out"] == 0
 
 
 async def test_compare_with_latest(server: ASGIServer, valohai_api: respx.MockRouter):

@@ -19,6 +19,7 @@ MAX_LISTED_EXECUTIONS = 50
 # other steps
 PREVIOUS_SEARCH_PAGE_SIZE = 20
 PREVIOUS_SEARCH_MAX_PAGES = 3
+MAX_METRICS = 200
 
 # the API's status filter values; "incomplete" covers created, queued, started and stopping
 ExecutionStatus = Literal["created", "queued", "started", "stopping", "stopped", "error", "complete", "incomplete"]
@@ -81,6 +82,7 @@ class ComparedExecution(TypedDict):
     price_usd: float  # an estimate while the execution runs
     metrics: dict[str, Metric]
     metrics_left_out: int
+    metrics_omitted: int
 
 
 class ExecutionComparison(TypedDict):
@@ -275,21 +277,28 @@ def is_number(value: JSONValue) -> bool:
     return isinstance(value, int | float) and not isinstance(value, bool)
 
 
-def summarize_metrics(detail: JSONObject, stream: list[JSONObject]) -> tuple[dict[str, Metric], int]:
+def summarize_metrics(detail: JSONObject, stream: list[JSONObject]) -> tuple[dict[str, Metric], int, int]:
     """
-    Each numeric metric's final value, from an execution's detail, and its min and max over the metadata stream,
-    and how many other metadata keys were left out.
+    Summarize an execution's numeric metrics, from its detail and its metadata stream.
+
+    Returns:
+        A tuple of:
+        - the metrics: each one's final value, from the detail's cumulative metadata,
+          and its min and max over the stream
+        - how many metadata keys were left out because their values aren't numbers
+        - how many numeric metrics were left out by the cap
     """
     cumulative_metadata = detail["cumulative_metadata"] or {}  # None before the execution prints any metadata
     # _time is when the metadata was printed, not a metric
     metadata = {key: value for key, value in cumulative_metadata.items() if key != "_time"}
+    finals = {key: value for key, value in metadata.items() if is_number(value)}
+    kept = list(finals.items())[:MAX_METRICS]
     metrics: dict[str, Metric] = {}
-    for key, final in metadata.items():
-        if is_number(final):
-            # the final value counts too, in case the stream was read before the detail
-            values = [final, *(line[key] for line in stream if is_number(line.get(key)))]
-            metrics[key] = {"final": final, "min": min(values), "max": max(values)}
-    return metrics, len(metadata) - len(metrics)
+    for key, final in kept:
+        # the final value counts too, in case the stream was read before the detail
+        values = [final, *(line[key] for line in stream if is_number(line.get(key)))]
+        metrics[key] = {"final": final, "min": min(values), "max": max(values)}
+    return metrics, len(metadata) - len(finals), len(finals) - len(kept)
 
 
 async def fetch_failure_details(api: ValohaiAPI, execution_id: str) -> FailureDetails:
@@ -383,6 +392,7 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         what it ran (commit, image, environment, runtime config, command, parameters and inputs)
         its price in USD (an estimate while it runs),
         and its numeric metrics: each one's final value, min and max (metrics_left_out counts other metadata keys).
+        Metrics are capped per execution; metrics_omitted counts the numeric metrics past the cap.
         Without arguments, compares the current user's latest execution with the previous one.
 
         Args:
@@ -420,8 +430,12 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
                 api.get(f"executions/{baseline_id}/metadata/"),
                 api.get(f"executions/{candidate_id}/metadata/"),
             )
-        baseline_metrics, baseline_metrics_left_out = summarize_metrics(baseline_detail, baseline_stream)
-        candidate_metrics, candidate_metrics_left_out = summarize_metrics(candidate_detail, candidate_stream)
+        baseline_metrics, baseline_metrics_left_out, baseline_metrics_omitted = summarize_metrics(
+            baseline_detail, baseline_stream
+        )
+        candidate_metrics, candidate_metrics_left_out, candidate_metrics_omitted = summarize_metrics(
+            candidate_detail, candidate_stream
+        )
         return {
             "baseline": {
                 "execution": summarize_execution(baseline_detail),
@@ -429,6 +443,7 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
                 "price_usd": baseline_detail["price"],
                 "metrics": baseline_metrics,
                 "metrics_left_out": baseline_metrics_left_out,
+                "metrics_omitted": baseline_metrics_omitted,
             },
             "candidate": {
                 "execution": summarize_execution(candidate_detail),
@@ -436,5 +451,6 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
                 "price_usd": candidate_detail["price"],
                 "metrics": candidate_metrics,
                 "metrics_left_out": candidate_metrics_left_out,
+                "metrics_omitted": candidate_metrics_omitted,
             },
         }
