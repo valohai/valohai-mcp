@@ -8,11 +8,6 @@ logger = get_logger(__name__)
 
 def main() -> None:
     settings = Settings.from_env()
-    # TODO remove once the server is ready for app.valohai.com
-    if settings.valohai_url == "https://app.valohai.com":
-        raise SystemExit(
-            "Not connecting to app.valohai.com yet. Set VALOHAI_HOST to another installation, e.g. http://localhost."
-        )
     if settings.valohai_token:
         logger.info("Token mode: calling %s with VALOHAI_TOKEN", settings.valohai_url)
     else:
