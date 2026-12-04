@@ -19,6 +19,7 @@ MAX_LISTED_EXECUTIONS = 50
 # other steps
 PREVIOUS_SEARCH_PAGE_SIZE = 20
 PREVIOUS_SEARCH_MAX_PAGES = 3
+MAX_METRICS = 200
 
 # the API's status filter values; "incomplete" covers created, queued, started and stopping
 ExecutionStatus = Literal["created", "queued", "started", "stopping", "stopped", "error", "complete", "incomplete"]
@@ -69,10 +70,19 @@ class LogTail(TypedDict):
     lines: list[str]
 
 
+class Metric(TypedDict):
+    final: float
+    min: float
+    max: float
+
+
 class ComparedExecution(TypedDict):
     execution: ExecutionSummary
     what_ran: WhatRan
     price_usd: float  # an estimate while the execution runs
+    metrics: dict[str, Metric]
+    metrics_left_out: int
+    metrics_omitted: int
 
 
 class ExecutionComparison(TypedDict):
@@ -263,6 +273,48 @@ def describe_what_ran(detail: JSONObject) -> WhatRan:
     }
 
 
+def is_number(value: JSONValue) -> bool:
+    return isinstance(value, int | float) and not isinstance(value, bool)
+
+
+def summarize_metrics(
+    detail: JSONObject, stream: list[JSONObject], keys: list[str] | None
+) -> tuple[dict[str, Metric], int, int]:
+    """
+    Summarize an execution's numeric metrics, from its detail and its metadata stream; only `keys` if given.
+
+    Returns:
+        A tuple of:
+        - the metrics: each one's final value, from the detail's cumulative metadata,
+          and its min and max over the stream
+        - how many metadata keys were left out because their values aren't numbers
+        - how many numeric metrics were left out by the cap
+    """
+    cumulative_metadata = detail["cumulative_metadata"] or {}  # None before the execution prints any metadata
+    # _time is when the metadata was printed, not a metric
+    final_values = {
+        key: value for key, value in cumulative_metadata.items() if key != "_time" and (keys is None or key in keys)
+    }
+    numeric_final_values = {key: value for key, value in final_values.items() if is_number(value)}
+    # at most MAX_METRICS of them, in the API's order
+    capped_final_values = list(numeric_final_values.items())[:MAX_METRICS]
+    # each range starts at the final value, which counts too, in case the stream was read before the detail
+    metrics: dict[str, Metric] = {
+        key: {"final": final, "min": final, "max": final} for key, final in capped_final_values
+    }
+    # widen the ranges in one pass over the stream
+    for line in stream:
+        for key, value in line.items():
+            metric = metrics.get(key)
+            # a metric's earlier values aren't always numbers: Valohai stores NaN and infinity as "nan" and "inf"
+            if metric is not None and is_number(value):
+                metric["min"] = min(metric["min"], value)
+                metric["max"] = max(metric["max"], value)
+    left_out = len(final_values) - len(numeric_final_values)
+    omitted = len(numeric_final_values) - len(capped_final_values)
+    return metrics, left_out, omitted
+
+
 async def fetch_failure_details(api: ValohaiAPI, execution_id: str) -> FailureDetails:
     detail, status_events, alerts, events = await asyncio.gather(
         api.get(f"executions/{execution_id}/"),
@@ -347,12 +399,15 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         candidate: str = "latest",
         project_id: str | None = None,
         only_mine: bool = True,
+        metric_keys: list[str] | None = None,
     ) -> ExecutionComparison:
         """
         Compare two executions side by side:
         for each, which execution it is (step, status, duration),
         what it ran (commit, image, environment, runtime config, command, parameters and inputs)
-        and its price in USD (an estimate while it runs).
+        its price in USD (an estimate while it runs),
+        and its numeric metrics: each one's final value, min and max (metrics_left_out counts other metadata keys).
+        Metrics are capped per execution; metrics_omitted counts the numeric metrics past the cap.
         Without arguments, compares the current user's latest execution with the previous one.
 
         Args:
@@ -362,6 +417,8 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
             candidate: The execution to compare: its ID, URL or counter, or "latest".
             project_id: The ID (UUID) of the project that a counter is in.
             only_mine: Whether "latest" and "previous" count only the current user's executions.
+            metric_keys: The names of the metrics to return, for example when metrics_omitted isn't zero and a
+                needed metric is missing. Default: all, up to the cap.
         """
         api = get_request_api(settings)
         # "latest" and "previous" share the current user; other references don't need it
@@ -370,27 +427,47 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         if baseline == "previous":
             # the baseline depends on the candidate, so they're fetched one after the other
             candidate_id = await fetch_execution_id(api, candidate, project_id, creator=creator)
-            candidate_detail = await api.get(f"executions/{candidate_id}/")
+            candidate_detail, candidate_stream = await asyncio.gather(
+                api.get(f"executions/{candidate_id}/"),
+                api.get(f"executions/{candidate_id}/metadata/"),
+            )
             baseline_id = await fetch_previous_execution_id(api, candidate_detail, creator=creator)
-            baseline_detail = await api.get(f"executions/{baseline_id}/")
+            baseline_detail, baseline_stream = await asyncio.gather(
+                api.get(f"executions/{baseline_id}/"),
+                api.get(f"executions/{baseline_id}/metadata/"),
+            )
         else:
             baseline_id, candidate_id = await asyncio.gather(
                 fetch_execution_id(api, baseline, project_id, creator=creator),
                 fetch_execution_id(api, candidate, project_id, creator=creator),
             )
-            baseline_detail, candidate_detail = await asyncio.gather(
+            baseline_detail, candidate_detail, baseline_stream, candidate_stream = await asyncio.gather(
                 api.get(f"executions/{baseline_id}/"),
                 api.get(f"executions/{candidate_id}/"),
+                api.get(f"executions/{baseline_id}/metadata/"),
+                api.get(f"executions/{candidate_id}/metadata/"),
             )
+        baseline_metrics, baseline_metrics_left_out, baseline_metrics_omitted = summarize_metrics(
+            baseline_detail, baseline_stream, metric_keys
+        )
+        candidate_metrics, candidate_metrics_left_out, candidate_metrics_omitted = summarize_metrics(
+            candidate_detail, candidate_stream, metric_keys
+        )
         return {
             "baseline": {
                 "execution": summarize_execution(baseline_detail),
                 "what_ran": describe_what_ran(baseline_detail),
                 "price_usd": baseline_detail["price"],
+                "metrics": baseline_metrics,
+                "metrics_left_out": baseline_metrics_left_out,
+                "metrics_omitted": baseline_metrics_omitted,
             },
             "candidate": {
                 "execution": summarize_execution(candidate_detail),
                 "what_ran": describe_what_ran(candidate_detail),
                 "price_usd": candidate_detail["price"],
+                "metrics": candidate_metrics,
+                "metrics_left_out": candidate_metrics_left_out,
+                "metrics_omitted": candidate_metrics_omitted,
             },
         }
