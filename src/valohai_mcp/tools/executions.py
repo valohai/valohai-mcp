@@ -292,17 +292,27 @@ def summarize_metrics(
     """
     cumulative_metadata = detail["cumulative_metadata"] or {}  # None before the execution prints any metadata
     # _time is when the metadata was printed, not a metric
-    metadata = {
+    final_values = {
         key: value for key, value in cumulative_metadata.items() if key != "_time" and (keys is None or key in keys)
     }
-    finals = {key: value for key, value in metadata.items() if is_number(value)}
-    kept = list(finals.items())[:MAX_METRICS]
-    metrics: dict[str, Metric] = {}
-    for key, final in kept:
-        # the final value counts too, in case the stream was read before the detail
-        values = [final, *(line[key] for line in stream if is_number(line.get(key)))]
-        metrics[key] = {"final": final, "min": min(values), "max": max(values)}
-    return metrics, len(metadata) - len(finals), len(finals) - len(kept)
+    numeric_final_values = {key: value for key, value in final_values.items() if is_number(value)}
+    # at most MAX_METRICS of them, in the API's order
+    capped_final_values = list(numeric_final_values.items())[:MAX_METRICS]
+    # each range starts at the final value, which counts too, in case the stream was read before the detail
+    metrics: dict[str, Metric] = {
+        key: {"final": final, "min": final, "max": final} for key, final in capped_final_values
+    }
+    # widen the ranges in one pass over the stream
+    for line in stream:
+        for key, value in line.items():
+            metric = metrics.get(key)
+            # a metric's earlier values aren't always numbers: Valohai stores NaN and infinity as "nan" and "inf"
+            if metric is not None and is_number(value):
+                metric["min"] = min(metric["min"], value)
+                metric["max"] = max(metric["max"], value)
+    left_out = len(final_values) - len(numeric_final_values)
+    omitted = len(numeric_final_values) - len(capped_final_values)
+    return metrics, left_out, omitted
 
 
 async def fetch_failure_details(api: ValohaiAPI, execution_id: str) -> FailureDetails:
