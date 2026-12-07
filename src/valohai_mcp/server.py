@@ -13,6 +13,8 @@ from valohai_mcp.tools import context, executions, projects, runs
 INSTRUCTIONS = """
 Tools for the Valohai MLOps platform, acting as the signed-in Valohai user.
 Executions are runs of one step of a project's valohai.yaml.
+To run a step of the user's repository: find_project, list_steps, then start_execution (dry_run first, and confirm
+with the user), follow it with get_execution_status, and summarize get_execution_report once it has finished.
 """
 
 
