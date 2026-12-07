@@ -214,3 +214,77 @@ async def test_read_only_token(server: ASGIServer, known_project: respx.MockRout
 
     with pytest.raises(ToolError, match=r"HTTP 403: .*\nThe Valohai token is read-only\. To make changes, sign in"):
         await call_start_execution(server, ARGUMENTS)
+
+
+def event(time: str, message: str, stream: str = "stdout") -> dict:
+    return {"stream": stream, "message": message, "time": f"2026-12-07T18:33:{time}"}
+
+
+def events_page(events: list[dict], *, truncated: bool = False) -> dict:
+    return {"total": len(events), "limit": 1000, "truncated": truncated, "events": events}
+
+
+async def call_get_execution_logs(server: ASGIServer, arguments: dict) -> dict:
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        result = await client.call_tool("get_execution_logs", arguments)
+    return result.structured_content
+
+
+async def test_follow_logs(server: ASGIServer, valohai_api: respx.MockRouter):
+    """
+    A counter in a project addresses the execution; the cursor then gives only the newer lines, also when lines
+    share a time.
+    """
+    valohai_api.get("projects/acme/churn/").respond(json=PROJECT)
+    started = [event("03.345000", "epoch 1"), event("04.492000", "setup done", "status"), event("04.492000", "epoch 2")]
+    logs_route = valohai_api.get(f"executions/{PROJECT_ID}:2/events/").mock(
+        side_effect=[
+            respx.MockResponse(json=events_page(started)),
+            respx.MockResponse(json=events_page([*started, event("04.492000", "epoch 3"), event("05.1", "epoch 4")])),
+        ]
+    )
+    arguments = {"execution": "#2", "project": "acme/churn", "stream": "stdout"}
+
+    first = await call_get_execution_logs(server, {**arguments, "tail": 1})
+    second = await call_get_execution_logs(server, {**arguments, "since_cursor": first["next_cursor"]})
+
+    assert dict(logs_route.calls.last.request.url.params) == {"limit": "1000"}
+    assert first == {
+        "lines": ["2026-12-07T18:33:04.492000 [stdout] epoch 2"],
+        "next_cursor": "2026-12-07T18:33:04.492000|2",
+        "more": False,
+        "skipped": False,
+    }
+    assert second == {
+        "lines": ["2026-12-07T18:33:04.492000 [stdout] epoch 3", "2026-12-07T18:33:05.1 [stdout] epoch 4"],
+        "next_cursor": "2026-12-07T18:33:05.1|1",
+        "more": False,
+        "skipped": False,
+    }
+
+
+@pytest.mark.parametrize(
+    ("since_cursor", "lines"),
+    [
+        pytest.param("2026-12-07T18:33:01.000000|1", ["epoch 9", "epoch 10"], id="after an earlier line"),
+        pytest.param("0001-01-01T00:00:00|0", ["epoch 9", "epoch 10"], id="after a call that read no lines"),
+        # epoch 10 may be the second line of 09 or a third, after one that was cut off
+        pytest.param("2026-12-07T18:33:09.000000|1", ["epoch 10"], id="at the time of the first line read"),
+    ],
+)
+async def test_logs_past_what_is_read(
+    server: ASGIServer, valohai_api: respx.MockRouter, since_cursor: str, lines: list[str]
+):
+    """Lines after the cursor that may be older than what one call reads are reported as skipped."""
+    valohai_api.get(f"executions/{EXECUTION_ID}/events/").respond(
+        json=events_page([event("09.000000", "epoch 9"), event("09.000000", "epoch 10")], truncated=True)
+    )
+
+    result = await call_get_execution_logs(server, {"execution": EXECUTION_ID, "since_cursor": since_cursor})
+
+    assert result == {
+        "lines": [f"2026-12-07T18:33:09.000000 [stdout] {line}" for line in lines],
+        "next_cursor": "2026-12-07T18:33:09.000000|2",
+        "more": False,
+        "skipped": True,
+    }

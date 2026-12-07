@@ -1,5 +1,6 @@
 import asyncio
-from typing import TypedDict
+from datetime import datetime
+from typing import Literal, TypedDict
 
 import httpx
 from fastmcp import FastMCP
@@ -9,6 +10,7 @@ from valohai_mcp.api import JSONObject, JSONValue, ValohaiAPI, ValohaiAPIError
 from valohai_mcp.auth import get_request_api
 from valohai_mcp.settings import Settings
 from valohai_mcp.tools.context import fetch_project, project_name
+from valohai_mcp.tools.executions import counter_from_reference, execution_id_from_reference, format_log_line
 from valohai_mcp.tools.projects import MAX_SCANNED_ENVIRONMENTS, CommitInfo, find_commit, summarize_commit
 
 #: How long to wait for Valohai to fetch the repository before starting; tool calls must stay well under 30 s.
@@ -17,6 +19,12 @@ FETCH_WAIT_SECONDS = 15
 FETCH_TIMEOUT_SECONDS = FETCH_WAIT_SECONDS + 5
 #: How many valid names an error lists.
 MAX_LISTED_NAMES = 30
+#: How many of the newest log events are read per call; new lines beyond these since the cursor are lost.
+LOG_EVENTS_READ = 1000
+MAX_LOG_LINES = 200
+DEFAULT_LOG_TAIL = 50
+
+LogStream = Literal["stdout", "stderr", "status", "all"]
 
 type InputURLs = str | list[str]
 
@@ -301,6 +309,95 @@ async def start(api: ValohaiAPI, arguments: StartArguments) -> StartResult:
     }
 
 
+class LogLines(TypedDict):
+    lines: list[str]  # oldest first: <time> [<stream>] <message>
+    next_cursor: str  # pass as since_cursor to get only the lines after these
+    more: bool  # more new lines than one call returns: call again with next_cursor right away
+    skipped: bool  # some lines between since_cursor and these were too old to read, so they're missing
+
+
+class LogCursor(TypedDict):
+    time: str  # the time of the last log event read
+    seen: int  # how many events at that time were read; events can share a time
+
+
+async def resolve_execution_id(api: ValohaiAPI, execution: str, project: str | None) -> str:
+    """How the API addresses the execution that an ID, URL or counter (#57 or 57, in `project`) refers to."""
+    counter = counter_from_reference(execution)
+    if counter is None:
+        return execution_id_from_reference(execution)
+    if project is None:
+        raise ToolError(
+            f"Execution {execution} is a counter, and counters are numbered per project: pass the project too, "
+            "or give the execution's ID or URL instead."
+        )
+    # the API takes <project ID>:<counter> wherever it takes an execution's ID
+    return f"{(await fetch_project(api, project))['id']}:{counter}"
+
+
+def encode_cursor(cursor: LogCursor) -> str:
+    return f"{cursor['time']}|{cursor['seen']}"
+
+
+def decode_cursor(cursor: str) -> LogCursor:
+    time, _, seen = cursor.rpartition("|")
+    try:
+        datetime.fromisoformat(time)
+        return {"time": time, "seen": int(seen)}
+    except ValueError:
+        raise ToolError(f"{cursor!r} isn't a cursor. Pass a next_cursor from an earlier call as is.") from None
+
+
+def cursor_after(events: list[JSONObject]) -> LogCursor | None:
+    """The cursor after the last of `events`; None if there are none."""
+    if not events:
+        return None
+    time = events[-1]["time"]
+    return {"time": time, "seen": sum(1 for e in events if e["time"] == time)}
+
+
+def events_after(events: list[JSONObject], cursor: LogCursor) -> tuple[list[JSONObject], bool]:
+    """
+    The events after `cursor`, and whether some events after it may be missing from the start of `events`: unless
+    `events` start before the cursor's time, those at its time and after may have been cut off before what was read.
+    """
+    after = datetime.fromisoformat(cursor["time"])
+    new: list[JSONObject] = []
+    at_cursor = 0
+    for event in events:
+        time = datetime.fromisoformat(event["time"])
+        if time > after:
+            new.append(event)
+        elif time == after:
+            at_cursor += 1
+            if at_cursor > cursor["seen"]:
+                new.append(event)
+    # counts at the cursor's time can't tell which of its events were read before, so only an earlier one is proof
+    reached_cursor = bool(events) and datetime.fromisoformat(events[0]["time"]) < after
+    return new, not reached_cursor
+
+
+async def read_logs(
+    api: ValohaiAPI, execution_id: str, stream: LogStream, tail: int, since_cursor: str | None
+) -> LogLines:
+    body = await api.get(f"executions/{execution_id}/events/", {"limit": LOG_EVENTS_READ})
+    events = body["events"]
+    if since_cursor:
+        cursor = decode_cursor(since_cursor)
+        new, skipped = events_after(events, cursor)
+        skipped = skipped and body["truncated"]
+        # oldest first, so that the next call goes on from where these end
+        returned, more = new[:MAX_LOG_LINES], len(new) > MAX_LOG_LINES
+        next_cursor = cursor_after(events[: len(events) - len(new) + len(returned)]) or cursor
+    else:
+        returned, more, skipped = events, False, False
+        next_cursor = cursor_after(events) or {"time": datetime.min.isoformat(), "seen": 0}
+    lines = [format_log_line(e) for e in returned if stream in {"all", e["stream"]}]
+    if not since_cursor:
+        lines = lines[-min(max(tail, 1), MAX_LOG_LINES) :]
+    return {"lines": lines, "next_cursor": encode_cursor(next_cursor), "more": more, "skipped": skipped}
+
+
 def register(mcp: FastMCP, *, settings: Settings) -> None:
     @mcp.tool
     # its parameters are the tool's interface
@@ -355,3 +452,27 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
             "dry_run": dry_run,
         }
         return await start(get_request_api(settings), arguments)
+
+    @mcp.tool
+    async def get_execution_logs(
+        execution: str,
+        project: str | None = None,
+        stream: LogStream = "all",
+        tail: int = DEFAULT_LOG_TAIL,
+        since_cursor: str | None = None,
+    ) -> LogLines:
+        """
+        Read an execution's log: stdout, stderr and the platform's status messages. Without since_cursor, the last
+        `tail` lines. To follow a running execution, call again with since_cursor set to the next_cursor you got:
+        you get only the lines after those, never the same line twice. If `more` is true, call again right away.
+
+        Args:
+            execution: The execution's ID, URL or counter (#57 or 57, with project).
+            project: The project's ID, owner/name, URL or name; needed for a counter.
+            stream: Only this stream's lines; "status" is the platform's messages (setup, exit code).
+            tail: Without since_cursor, how many of the last lines to return, at most 200.
+            since_cursor: A next_cursor from an earlier call on this execution.
+        """
+        api = get_request_api(settings)
+        execution_id = await resolve_execution_id(api, execution, project)
+        return await read_logs(api, execution_id, stream, tail, since_cursor)
