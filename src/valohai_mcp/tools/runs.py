@@ -420,6 +420,11 @@ class ExecutionReport(TypedDict):
     outputs_total: int
 
 
+class StopResult(TypedDict):
+    execution: ExecutionHeader
+    message: str
+
+
 class LogCursor(TypedDict):
     time: str  # the time of the last log event read
     seen: int  # how many events at that time were read; events can share a time
@@ -687,6 +692,22 @@ async def fetch_report(api: ValohaiAPI, execution_id: str) -> ExecutionReport:
     }
 
 
+async def stop(api: ValohaiAPI, execution_id: str) -> StopResult:
+    try:
+        response = await api.post(f"executions/{execution_id}/stop/", {})
+    except ValohaiAPIError as e:
+        if e.status_code != 412:
+            raise
+        # 412 Precondition Failed: it has ended, or is stopping already
+        detail = await api.get(f"executions/{execution_id}/")
+        return {
+            "execution": summarize_header(detail),
+            "message": f"Not stopped: the execution is {detail['status']} already.",
+        }
+    detail = await api.get(f"executions/{execution_id}/")
+    return {"execution": summarize_header(detail), "message": response["message"]}
+
+
 def register(mcp: FastMCP, *, settings: Settings) -> None:
     @mcp.tool
     # its parameters are the tool's interface
@@ -803,3 +824,17 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         """
         api = get_request_api(settings)
         return await fetch_report(api, await resolve_execution_id(api, execution, project))
+
+    @mcp.tool
+    async def stop_execution(execution: str, project: str | None = None) -> StopResult:
+        """
+        Stop a queued or running execution. This changes data: confirm with the user first, unless they asked to
+        stop this very execution. A running execution stops after its code is signalled, so it is "stopping" for
+        a while; check with get_execution_status. It needs a Valohai token that can make changes (scope `api`).
+
+        Args:
+            execution: The execution's ID, URL or counter (#57 or 57, with project).
+            project: The project's ID, owner/name, URL or name; needed for a counter.
+        """
+        api = get_request_api(settings)
+        return await stop(api, await resolve_execution_id(api, execution, project))

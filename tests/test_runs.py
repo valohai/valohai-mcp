@@ -539,3 +539,30 @@ async def test_report_of_running_execution(server: ASGIServer, valohai_api: resp
 
     with pytest.raises(ToolError, match=r"^NOT_FINISHED: Execution #3 is started, so there is no report yet\."):
         await call_get_execution_report(server, {"execution": EXECUTION_ID})
+
+
+async def call_stop_execution(server: ASGIServer, arguments: dict) -> dict:
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        result = await client.call_tool("stop_execution", arguments)
+    return result.structured_content
+
+
+async def test_stop_execution(server: ASGIServer, valohai_api: respx.MockRouter):
+    stop_route = valohai_api.post(f"executions/{EXECUTION_ID}/stop/").respond(json={"message": "Stop signal sent"})
+    valohai_api.get(f"executions/{EXECUTION_ID}/").respond(json={**EXECUTION_DETAIL, "status": "stopping"})
+
+    result = await call_stop_execution(server, {"execution": EXECUTION_ID})
+
+    assert json.loads(stop_route.calls.last.request.content) == {}
+    assert result == {"execution": {**EXECUTION_HEADER, "status": "stopping"}, "message": "Stop signal sent"}
+
+
+async def test_stop_ended_execution(server: ASGIServer, valohai_api: respx.MockRouter):
+    valohai_api.post(f"executions/{EXECUTION_ID}/stop/").respond(
+        412, json={"message": "Execution not in state to be stopped", "code": "invalid_operation"}
+    )
+    valohai_api.get(f"executions/{EXECUTION_ID}/").respond(json={**EXECUTION_DETAIL, "status": "complete"})
+
+    result = await call_stop_execution(server, {"execution": EXECUTION_ID})
+
+    assert result["message"] == "Not stopped: the execution is complete already."
