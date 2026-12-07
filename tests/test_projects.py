@@ -240,3 +240,73 @@ async def test_list_steps_of_unfetched_commit(server: ASGIServer, valohai_api: r
         "identifier_prefix": "0badc0de",
         "limit": "2",
     }
+
+
+async def test_list_environments(server: ASGIServer, valohai_api: respx.MockRouter):
+    """The project's default environment first, whatever the API's order."""
+    valohai_api.get("projects/acme/churn/").respond(json=PROJECT)
+    environment = {
+        "name": "CPU",
+        "slug": "aws-cpu",
+        "type": "vm",
+        "description": "4 cores, 16GB memory",
+        "gpu_spec": "",
+        "has_gpu": False,
+        "spot": False,
+        "per_hour_price_usd": "0.19200",
+        "is_default": False,
+        "unfinished_job_count": 0,
+    }
+    gpu_environment = {
+        **environment,
+        "name": "GPU",
+        "slug": "aws-gpu",
+        "description": "",
+        "gpu_spec": "1x T4",
+        "has_gpu": True,
+        "spot": True,
+        "per_hour_price_usd": "0.52600",
+        "is_default": True,
+        "unfinished_job_count": 3,
+    }
+    environments_route = valohai_api.get("environments/").respond(
+        json={"count": 2, "next": None, "previous": None, "results": [environment, gpu_environment]}
+    )
+
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        result = await client.call_tool("list_environments", {"project": "acme/churn"})
+
+    assert dict(environments_route.calls.last.request.url.params) == {
+        "project": CHURN["id"],
+        "enabled": "true",
+        "include": "is_default,unfinished_job_count",
+        "limit": "200",
+    }
+    assert result.structured_content == {
+        "project": "acme/churn",
+        "environments": [
+            {
+                "slug": "aws-gpu",
+                "name": "GPU",
+                "default": True,
+                "type": "vm",
+                "gpu": "1x T4",
+                "description": None,
+                "spot": True,
+                "price_per_hour_usd": 0.526,
+                "unfinished_jobs": 3,
+            },
+            {
+                "slug": "aws-cpu",
+                "name": "CPU",
+                "default": False,
+                "type": "vm",
+                "gpu": None,
+                "description": "4 cores, 16GB memory",
+                "spot": False,
+                "price_per_hour_usd": 0.192,
+                "unfinished_jobs": 0,
+            },
+        ],
+        "total": 2,
+    }

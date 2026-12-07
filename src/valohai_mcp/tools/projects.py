@@ -20,6 +20,10 @@ MAX_STEP_PARAMETERS = 100
 MAX_STEP_INPUTS = 50
 MAX_CHOICES = 20
 MAX_STEP_DESCRIPTION_LENGTH = 200
+#: The project's default environment is picked out of this many, so it's listed even when it sorts late.
+MAX_SCANNED_ENVIRONMENTS = 200
+MAX_LISTED_ENVIRONMENTS = 50
+MAX_ENVIRONMENT_DESCRIPTION_LENGTH = 200
 
 
 class ProjectMatch(TypedDict):
@@ -270,6 +274,57 @@ async def list_project_steps(
     }
 
 
+class EnvironmentInfo(TypedDict):
+    slug: str  # what start_execution takes
+    name: str
+    default: bool  # the project's default, used when neither the request nor valohai.yaml names one
+    type: str  # vm, kubernetes, slurm, …
+    gpu: str | None  # free text an admin enters, such as "4x V100"; None for no GPU
+    description: str | None  # free text an admin enters, often the CPU and memory, such as "4 cores, 16GB memory"
+    spot: bool  # spot instances are cheaper but can be interrupted
+    price_per_hour_usd: float
+    unfinished_jobs: int  # queued and running jobs; a new run may wait behind them
+
+
+class Environments(TypedDict):
+    project: str  # owner/name
+    environments: list[EnvironmentInfo]
+    total: int
+
+
+def summarize_environment(environment: JSONObject) -> EnvironmentInfo:
+    return {
+        "slug": environment["slug"],
+        "name": environment["name"],
+        "default": environment["is_default"],
+        "type": environment["type"],
+        "gpu": environment["gpu_spec"] or None,
+        "description": bounded(environment["description"], MAX_ENVIRONMENT_DESCRIPTION_LENGTH) or None,
+        "spot": environment["spot"],
+        "price_per_hour_usd": float(environment["per_hour_price_usd"]),  # a decimal string, such as "0.42000"
+        "unfinished_jobs": environment["unfinished_job_count"],
+    }
+
+
+async def list_project_environments(api: ValohaiAPI, project_reference: str) -> Environments:
+    project = await fetch_project(api, project_reference)
+    page = await api.get(
+        "environments/",
+        {
+            "project": project["id"],
+            "enabled": "true",
+            "include": "is_default,unfinished_job_count",
+            "limit": MAX_SCANNED_ENVIRONMENTS,
+        },
+    )
+    environments = sorted(page["results"], key=lambda e: not e["is_default"])[:MAX_LISTED_ENVIRONMENTS]
+    return {
+        "project": project_name(project),
+        "environments": [summarize_environment(e) for e in environments],
+        "total": page["count"],
+    }
+
+
 def register(mcp: FastMCP, *, settings: Settings) -> None:
     @mcp.tool
     async def find_project(git_remote_url: str | None = None, name: str | None = None) -> ProjectMatches:
@@ -310,3 +365,15 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
             step: Only this step.
         """
         return await list_project_steps(get_request_api(settings), project, commit, branch, step)
+
+    @mcp.tool
+    async def list_environments(project: str) -> Environments:
+        """
+        List the environments (machine types) the user can run a project's executions in, the project's default
+        first: each one's slug, name, GPU, description (often CPU and memory), price per hour and queue length.
+        Pass a slug as start_execution's environment. When the user asks for a GPU, pick from those with a gpu.
+
+        Args:
+            project: The project's ID, owner/name, URL, or name.
+        """
+        return await list_project_environments(get_request_api(settings), project)
