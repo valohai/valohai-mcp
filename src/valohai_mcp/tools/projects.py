@@ -5,15 +5,21 @@ from urllib.parse import urlsplit
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 
-from valohai_mcp.api import JSONObject, ValohaiAPI
+from valohai_mcp.api import JSONObject, JSONValue, QueryParams, ValohaiAPI
 from valohai_mcp.auth import get_request_api
 from valohai_mcp.settings import Settings
+from valohai_mcp.tools.context import bounded, fetch_project, project_name
 
 #: Repositories are matched to a remote URL among this many of those the user can access.
 MAX_SCANNED_REPOSITORIES = 500
 #: A project name is looked for among this many of the user's projects.
 MAX_SCANNED_PROJECTS = 500
 MAX_MATCHES = 20
+MAX_STEPS = 50
+MAX_STEP_PARAMETERS = 100
+MAX_STEP_INPUTS = 50
+MAX_CHOICES = 20
+MAX_STEP_DESCRIPTION_LENGTH = 200
 
 
 class ProjectMatch(TypedDict):
@@ -49,10 +55,6 @@ def normalize_git_url(url: str) -> str:
         host, path = "", url
     path = path.strip("/").removesuffix(".git").strip("/")
     return f"{host}/{path}".lower()
-
-
-def project_name(project: JSONObject) -> str:
-    return f"{project['owner']['username']}/{project['name']}"
 
 
 def summarize_project(project: JSONObject, repositories: list[str]) -> ProjectMatch:
@@ -118,6 +120,156 @@ async def find_projects(api: ValohaiAPI, git_remote_url: str | None, name: str |
     return {"matches": matches[:MAX_MATCHES], "total": len(matches), "search_truncated": truncated}
 
 
+class CommitInfo(TypedDict):
+    identifier: str
+    ref: str  # the branch or tag it was fetched from
+    committed: str | None  # None when the version control system gave no time
+    fetched: str
+
+
+class StepParameter(TypedDict):
+    name: str
+    type: str  # string, integer, float or flag
+    default: JSONValue  # None when there is none; a list for a parameter that takes multiple values
+    optional: bool
+    multiple: bool
+    choices: list[JSONValue] | None
+    description: str | None
+
+
+class StepInput(TypedDict):
+    name: str
+    default: JSONValue  # None when there is none; a URL, datum URL or a list of them
+    optional: bool
+    description: str | None
+
+
+class Step(TypedDict):
+    name: str
+    image: str
+    environment: str | None  # the environment valohai.yaml sets for the step; None means the project default
+    parameters: list[StepParameter]
+    parameters_omitted: int
+    inputs: list[StepInput]
+    inputs_omitted: int
+
+
+class Steps(TypedDict):
+    project: str  # owner/name
+    commit: CommitInfo
+    steps: list[Step]
+    steps_omitted: int
+
+
+def commit_not_found(what: str) -> ToolError:
+    return ToolError(
+        f"COMMIT_NOT_FOUND: Valohai has no {what} in this project. Either it hasn't been pushed, or it was pushed "
+        "after Valohai last fetched the repository. Check for unpushed changes (`git status`, `git log @{u}..`) and "
+        "ask the user to push them; start_execution fetches the repository before it looks for the commit."
+    )
+
+
+async def find_commit(api: ValohaiAPI, project_id: str, commit: str | None, branch: str | None) -> JSONObject:
+    """
+    The fetched commit with its config: `commit` (an identifier or a prefix of one), the newest commit on `branch`,
+    or the project's newest commit fetched from Git.
+    """
+    if commit is not None and branch is not None:
+        raise ToolError("Give commit or branch, not both.")
+    if commit is not None:
+        commits = await api.get("commits/", {"project": project_id, "identifier_prefix": commit, "limit": 2})
+        if len(commits["results"]) > 1:
+            raise ToolError(f"More than one commit starts with {commit!r}. Give more of the commit hash.")
+        what = f"commit {commit!r}"
+    else:
+        newest: QueryParams = {"project": project_id, "ordering": "-commit_time", "limit": 1}
+        if branch is not None:
+            commits = await api.get("commits/", {**newest, "commit_ref": branch})
+            what = f"branch {branch!r}"
+        else:
+            # A repository's ref is a list of branch patterns, such as "master, main", so it names no one branch.
+            # Ad hoc commits are code uploaded from someone's machine, not the repository's.
+            commits = await api.get("commits/", {**newest, "adhoc": "false", "hidden": "false"})
+            what = "commit fetched from Git"
+    if not commits["results"]:
+        raise commit_not_found(what)
+    # an identifier can be in several projects; `project` picks this project's commit
+    identifier = commits["results"][0]["identifier"]
+    return await api.get(f"commits/{identifier}/", {"project": project_id, "include": "config"})
+
+
+def describe(item: JSONObject) -> str | None:
+    description = item.get("description")  # valohai.yaml leaves it out when there is none
+    return bounded(description, MAX_STEP_DESCRIPTION_LENGTH) if description else None
+
+
+def summarize_parameter(parameter: JSONObject) -> StepParameter:
+    choices = parameter.get("choices")  # left out when the parameter takes any value
+    return {
+        "name": parameter["name"],
+        "type": parameter["type"],
+        # valohai.yaml leaves default out when there is none, and optional out for flags, which always are
+        "default": parameter.get("default"),
+        "optional": parameter.get("optional", True),
+        "multiple": "multiple" in parameter,
+        "choices": choices[:MAX_CHOICES] if choices else None,
+        "description": describe(parameter),
+    }
+
+
+def summarize_input(input_: JSONObject) -> StepInput:
+    return {
+        "name": input_["name"],
+        "default": input_.get("default"),  # left out when there is none
+        "optional": input_["optional"],
+        "description": describe(input_),
+    }
+
+
+def summarize_step(step: JSONObject) -> Step:
+    # valohai.yaml leaves out what a step doesn't define
+    parameters = step.get("parameters", [])
+    inputs = step.get("inputs", [])
+    return {
+        "name": step["name"],
+        "image": step["image"],
+        "environment": step.get("environment"),
+        "parameters": [summarize_parameter(p) for p in parameters[:MAX_STEP_PARAMETERS]],
+        "parameters_omitted": max(len(parameters) - MAX_STEP_PARAMETERS, 0),
+        "inputs": [summarize_input(i) for i in inputs[:MAX_STEP_INPUTS]],
+        "inputs_omitted": max(len(inputs) - MAX_STEP_INPUTS, 0),
+    }
+
+
+def summarize_commit(commit: JSONObject) -> CommitInfo:
+    return {
+        "identifier": commit["identifier"],
+        "ref": commit["ref"],
+        "committed": commit["commit_time"],
+        "fetched": commit["ctime"],
+    }
+
+
+async def list_project_steps(
+    api: ValohaiAPI, project_reference: str, commit: str | None, branch: str | None, step: str | None
+) -> Steps:
+    project = await fetch_project(api, project_reference)
+    commit_detail = await find_commit(api, project["id"], commit, branch)
+    steps = [d["step"] for d in commit_detail["config"] if "step" in d]
+    if step is not None:
+        steps = [s for s in steps if s["name"] == step]
+        if not steps:
+            raise ToolError(
+                f"Commit {commit_detail['identifier']} defines no step {step!r}. Call without step to list them."
+            )
+    return {
+        "project": project_name(project),
+        "commit": summarize_commit(commit_detail),
+        "steps": [summarize_step(s) for s in steps[:MAX_STEPS]],
+        "steps_omitted": max(len(steps) - MAX_STEPS, 0),
+    }
+
+
 def register(mcp: FastMCP, *, settings: Settings) -> None:
     @mcp.tool
     async def find_project(git_remote_url: str | None = None, name: str | None = None) -> ProjectMatches:
@@ -134,3 +286,27 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
             name: The project's name or owner/name. With git_remote_url too, only projects matching both.
         """
         return await find_projects(get_request_api(settings), git_remote_url, name)
+
+    @mcp.tool
+    async def list_steps(
+        project: str,
+        commit: str | None = None,
+        branch: str | None = None,
+        step: str | None = None,
+    ) -> Steps:
+        """
+        List the steps a project's valohai.yaml defines at one commit, with what each takes: its parameters (name,
+        type, default, whether optional, choices) and inputs (name, default, whether optional), its image, and the
+        environment it asks for. Use it before start_execution, to know which step to run and what it accepts.
+
+        Without commit or branch, uses the project's newest commit fetched from Git, on whichever branch; pass the
+        user's current branch (`git branch --show-current`) to get its newest commit instead. Only commits Valohai
+        has fetched are known; if the commit or branch isn't, it fails with COMMIT_NOT_FOUND.
+
+        Args:
+            project: The project's ID, owner/name, URL, or name.
+            commit: A commit hash, or the start of one.
+            branch: A branch or tag; its newest fetched commit is used.
+            step: Only this step.
+        """
+        return await list_project_steps(get_request_api(settings), project, commit, branch, step)
