@@ -10,7 +10,13 @@ from valohai_mcp.api import JSONObject, JSONValue, ValohaiAPI, ValohaiAPIError
 from valohai_mcp.auth import get_request_api
 from valohai_mcp.settings import Settings
 from valohai_mcp.tools.context import fetch_project, project_name
-from valohai_mcp.tools.executions import counter_from_reference, execution_id_from_reference, format_log_line
+from valohai_mcp.tools.executions import (
+    counter_from_reference,
+    describe_resources,
+    execution_id_from_reference,
+    fetch_stats,
+    format_log_line,
+)
 from valohai_mcp.tools.projects import MAX_SCANNED_ENVIRONMENTS, CommitInfo, find_commit, summarize_commit
 
 #: How long to wait for Valohai to fetch the repository before starting; tool calls must stay well under 30 s.
@@ -23,6 +29,10 @@ MAX_LISTED_NAMES = 30
 LOG_EVENTS_READ = 1000
 MAX_LOG_LINES = 200
 DEFAULT_LOG_TAIL = 50
+#: Without a cursor, how many of the last log lines get_execution_status returns.
+STATUS_LOG_TAIL = 20
+MAX_STATUS_METRICS = 50
+UNFINISHED_STATUSES = {"created", "queued", "started", "stopping"}
 
 LogStream = Literal["stdout", "stderr", "status", "all"]
 
@@ -316,6 +326,45 @@ class LogLines(TypedDict):
     skipped: bool  # some lines between since_cursor and these were too old to read, so they're missing
 
 
+class ResourceUsageNow(TypedDict):
+    current: float | None  # None when the latest reading has no value
+    peak: float
+    total: float | None  # None when Valohai doesn't know what the execution has
+
+
+class UsageNow(TypedDict):
+    """An execution's use of each resource now and at its peak, as in Usage; None for a resource with no data."""
+
+    cpu_cores: ResourceUsageNow | None  # busy CPU cores
+    memory_mib: ResourceUsageNow | None
+    gpus: ResourceUsageNow | None  # busy GPUs; only with one GPU
+    gpu_memory_mib: ResourceUsageNow | None
+
+
+class ExecutionHeader(TypedDict):
+    id: str
+    reference: str  # #<counter>
+    project: str
+    step: str
+    title: str
+    status: str  # created, queued, started, stopping, complete, error or stopped
+    status_detail: str | None
+    url: str
+
+
+class ExecutionProgress(TypedDict):
+    execution: ExecutionHeader
+    finished: bool
+    created: str
+    ended: str | None
+    duration_seconds: float | None  # how long it has run, or ran
+    #: the latest value of each metadata key the execution printed
+    metrics: dict[str, JSONValue]
+    metrics_omitted: int
+    usage: UsageNow | None  # None before the execution runs, or when it reported no stats
+    log: LogLines
+
+
 class LogCursor(TypedDict):
     time: str  # the time of the last log event read
     seen: int  # how many events at that time were read; events can share a time
@@ -398,6 +447,55 @@ async def read_logs(
     return {"lines": lines, "next_cursor": encode_cursor(next_cursor), "more": more, "skipped": skipped}
 
 
+def summarize_header(detail: JSONObject) -> ExecutionHeader:
+    return {
+        "id": detail["id"],
+        "reference": f"#{detail['counter']}",
+        "project": project_name(detail["project"]),
+        "step": detail["step"],
+        "title": detail["title"],
+        "status": detail["status"],
+        "status_detail": detail["status_detail"],
+        "url": detail["urls"]["display"],
+    }
+
+
+def latest_metrics(detail: JSONObject) -> tuple[dict[str, JSONValue], int]:
+    """The latest value of each metadata key, capped, and how many keys the cap left out."""
+    metadata = detail["cumulative_metadata"] or {}  # None before the execution prints any metadata
+    # _time is when the metadata was printed, not a metric
+    metrics = {key: value for key, value in metadata.items() if key != "_time"}
+    return dict(list(metrics.items())[:MAX_STATUS_METRICS]), max(len(metrics) - MAX_STATUS_METRICS, 0)
+
+
+def describe_usage_now(stats: JSONObject | None) -> UsageNow | None:
+    """An execution's use of CPU, memory and GPU now and at its peak, from its stats."""
+    if stats is None:
+        return None
+    readings = stats["stats"]
+    return describe_resources(readings["version"], {"current": readings["current"], "peak": readings["peak"]})
+
+
+async def fetch_status(api: ValohaiAPI, execution_id: str, since_cursor: str | None) -> ExecutionProgress:
+    detail, stats, log = await asyncio.gather(
+        api.get(f"executions/{execution_id}/"),
+        fetch_stats(api, execution_id),
+        read_logs(api, execution_id, "all", STATUS_LOG_TAIL, since_cursor),
+    )
+    metrics, metrics_omitted = latest_metrics(detail)
+    return {
+        "execution": summarize_header(detail),
+        "finished": detail["status"] not in UNFINISHED_STATUSES,
+        "created": detail["ctime"],
+        "ended": detail["end_time"],
+        "duration_seconds": detail["duration"],
+        "metrics": metrics,
+        "metrics_omitted": metrics_omitted,
+        "usage": describe_usage_now(stats),
+        "log": log,
+    }
+
+
 def register(mcp: FastMCP, *, settings: Settings) -> None:
     @mcp.tool
     # its parameters are the tool's interface
@@ -478,3 +576,25 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         api = get_request_api(settings)
         execution_id = await resolve_execution_id(api, execution, project)
         return await read_logs(api, execution_id, stream, tail, since_cursor)
+
+    @mcp.tool
+    async def get_execution_status(
+        execution: str, project: str | None = None, since_cursor: str | None = None
+    ) -> ExecutionProgress:
+        """
+        Check how an execution is doing: its status, how long it has run, the latest value of each metric it
+        printed, its CPU, memory and GPU use now and at peak (busy CPU cores, MiB, busy GPUs; each against what it
+        has), and its newest log lines. Returns at once; it doesn't wait for the run.
+
+        To follow a run, call it again every so often (every 30 to 60 s suits most runs) with since_cursor set to
+        log.next_cursor: the log then has only the lines after those you have seen. If log.more is true, call again
+        right away. When finished is true and log.more is false, the run is over and its log read: call
+        get_execution_report for the summary.
+
+        Args:
+            execution: The execution's ID, URL or counter (#57 or 57, with project).
+            project: The project's ID, owner/name, URL or name; needed for a counter.
+            since_cursor: The log.next_cursor of an earlier call on this execution.
+        """
+        api = get_request_api(settings)
+        return await fetch_status(api, await resolve_execution_id(api, execution, project), since_cursor)

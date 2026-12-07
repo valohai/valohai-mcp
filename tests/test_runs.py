@@ -288,3 +288,109 @@ async def test_logs_past_what_is_read(
         "more": False,
         "skipped": True,
     }
+
+
+STATS = {
+    "time": 1796668413.0,
+    "version": 2,
+    "current": {
+        "time": 1796668413.0,
+        "cpu_usage": 1.0,  # busy CPUs
+        "memory_usage_kb": 2097152,
+        "memory_total_kb": 16777216,
+        "num_cpus": 4,
+        "num_gpus": 1,
+        "gpu_usage": 0.636,
+        "gpu_memory_usage_kb": 2396302,
+        "gpu_memory_total_kb": 6685696,
+    },
+    "peak": {
+        "time": 1796668413.0,
+        "cpu_usage": 2.0,
+        "memory_usage_kb": 4194304,
+        "memory_total_kb": 16777216,
+        "num_cpus": 4,
+        "num_gpus": 1,
+        "gpu_usage": 0.9,
+        "gpu_memory_usage_kb": 3145728,
+        "gpu_memory_total_kb": 6685696,
+    },
+}
+EXECUTION_DETAIL = {
+    "id": EXECUTION_ID,
+    "counter": 3,
+    "title": "lr test",
+    "step": "train",
+    "status": "started",
+    "status_detail": None,
+    "project": {"id": PROJECT_ID, "name": "churn", "owner": {"id": 7, "username": "acme"}},
+    "urls": {"display": f"https://valohai.test/p/acme/churn/execution/{EXECUTION_ID}/"},
+    "ctime": "2026-12-07T18:32:52.647641Z",
+    "end_time": None,
+    "duration": 12.0,
+    "cumulative_metadata": {"epoch": 13, "loss": 2.82, "_time": 1796668412.5},
+}
+EXECUTION_HEADER = {
+    "id": EXECUTION_ID,
+    "reference": "#3",
+    "project": "acme/churn",
+    "step": "train",
+    "title": "lr test",
+    "status": "started",
+    "status_detail": None,
+    "url": f"https://valohai.test/p/acme/churn/execution/{EXECUTION_ID}/",
+}
+
+
+async def call_get_execution_status(server: ASGIServer, arguments: dict) -> dict:
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        result = await client.call_tool("get_execution_status", arguments)
+    return result.structured_content
+
+
+async def test_execution_status(server: ASGIServer, valohai_api: respx.MockRouter):
+    valohai_api.get(f"executions/{EXECUTION_ID}/").respond(json=EXECUTION_DETAIL)
+    valohai_api.get(f"executions/{EXECUTION_ID}/stats/").respond(json={"stats": STATS})
+    valohai_api.get(f"executions/{EXECUTION_ID}/events/").respond(
+        json=events_page([event("04.492000", "epoch 13"), event("05.100000", "epoch 14")])
+    )
+
+    result = await call_get_execution_status(
+        server, {"execution": EXECUTION_ID, "since_cursor": "2026-12-07T18:33:04.492000|1"}
+    )
+
+    assert result == {
+        "execution": EXECUTION_HEADER,
+        "finished": False,
+        "created": "2026-12-07T18:32:52.647641Z",
+        "ended": None,
+        "duration_seconds": 12.0,
+        "metrics": {"epoch": 13, "loss": 2.82},
+        "metrics_omitted": 0,
+        "usage": {
+            "cpu_cores": {"current": 1.0, "peak": 2.0, "total": 4.0},
+            "memory_mib": {"current": 2048.0, "peak": 4096.0, "total": 16384.0},
+            "gpus": {"current": 0.64, "peak": 0.9, "total": 1.0},
+            "gpu_memory_mib": {"current": 2340.1, "peak": 3072.0, "total": 6529.0},
+        },
+        "log": {
+            "lines": ["2026-12-07T18:33:05.100000 [stdout] epoch 14"],
+            "next_cursor": "2026-12-07T18:33:05.100000|1",
+            "more": False,
+            "skipped": False,
+        },
+    }
+
+
+async def test_queued_execution_status(server: ASGIServer, valohai_api: respx.MockRouter):
+    """Before it runs, an execution has no metadata, stats or log."""
+    queued = {**EXECUTION_DETAIL, "status": "queued", "duration": None, "cumulative_metadata": None}
+    valohai_api.get(f"executions/{EXECUTION_ID}/").respond(json=queued)
+    valohai_api.get(f"executions/{EXECUTION_ID}/stats/").respond(204)
+    valohai_api.get(f"executions/{EXECUTION_ID}/events/").respond(json=events_page([]))
+
+    result = await call_get_execution_status(server, {"execution": EXECUTION_ID})
+
+    assert result["metrics"] == {}
+    assert result["usage"] is None
+    assert result["log"]["lines"] == []
