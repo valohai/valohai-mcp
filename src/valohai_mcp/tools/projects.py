@@ -165,18 +165,27 @@ class Steps(TypedDict):
     steps_omitted: int
 
 
-def commit_not_found(what: str) -> ToolError:
+def commit_not_found(what: str, fetched: str | None) -> ToolError:
+    if fetched is None:
+        why = (
+            "Either it hasn't been pushed, or it was pushed after Valohai last fetched the repository; "
+            "start_execution fetches the repository before it looks for the commit."
+        )
+    else:
+        why = f"{fetched} If it was pushed, Valohai should know it now, so it likely hasn't been."
     return ToolError(
-        f"COMMIT_NOT_FOUND: Valohai has no {what} in this project. Either it hasn't been pushed, or it was pushed "
-        "after Valohai last fetched the repository. Check for unpushed changes (`git status`, `git log @{u}..`) and "
-        "ask the user to push them; start_execution fetches the repository before it looks for the commit."
+        f"COMMIT_NOT_FOUND: Valohai has no {what} in this project. {why} Check for unpushed changes (`git status`, "
+        "`git log @{u}..`) and ask the user to push them."
     )
 
 
-async def find_commit(api: ValohaiAPI, project_id: str, commit: str | None, branch: str | None) -> JSONObject:
+async def find_commit(
+    api: ValohaiAPI, project_id: str, commit: str | None, branch: str | None, *, fetched: str | None = None
+) -> JSONObject:
     """
     The fetched commit with its config: `commit` (an identifier or a prefix of one), the newest commit on `branch`,
-    or the project's newest commit fetched from Git.
+    or the project's newest commit fetched from Git. `fetched` says what fetching the repository just did, if it was
+    fetched.
     """
     if commit is not None and branch is not None:
         raise ToolError("Give commit or branch, not both.")
@@ -196,7 +205,7 @@ async def find_commit(api: ValohaiAPI, project_id: str, commit: str | None, bran
             commits = await api.get("commits/", {**newest, "adhoc": "false", "hidden": "false"})
             what = "commit fetched from Git"
     if not commits["results"]:
-        raise commit_not_found(what)
+        raise commit_not_found(what, fetched)
     # an identifier can be in several projects; `project` picks this project's commit
     identifier = commits["results"][0]["identifier"]
     return await api.get(f"commits/{identifier}/", {"project": project_id, "include": "config"})
