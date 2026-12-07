@@ -401,3 +401,141 @@ async def test_queued_execution_status(server: ASGIServer, valohai_api: respx.Mo
     assert result["metrics"] == {}
     assert result["hardware"] is None
     assert result["log"]["lines"] == []
+
+
+FAILED_EXECUTION_DETAIL = {
+    **EXECUTION_DETAIL,
+    "status": "error",
+    "end_time": "2026-12-07T18:35:29.979361Z",
+    "duration": 20.3,
+    "commit": {"identifier": "4c305af", "description": "", "public_url": None},
+    "image": "python:3.14",
+    "environment": {
+        "name": "GPU",
+        "description": "",
+        "has_gpu": True,
+        "gpu_spec": "1x T4",
+        "spot": False,
+    },
+    "runtime_config": {},
+    "command": "python train.py {parameters}",
+    "interpolated_command": "python train.py --epochs=20",
+    "parameters": {"epochs": 20},
+    "inputs": [],
+    "price": 0.12,
+}
+
+
+async def call_get_execution_report(server: ASGIServer, arguments: dict) -> dict:
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        result = await client.call_tool("get_execution_report", arguments)
+    return result.structured_content
+
+
+async def test_report_of_failed_execution(server: ASGIServer, valohai_api: respx.MockRouter):
+    valohai_api.get(f"executions/{EXECUTION_ID}/").respond(json=FAILED_EXECUTION_DETAIL)
+    valohai_api.get(f"executions/{EXECUTION_ID}/metadata/").respond(
+        json=[{"epoch": 1, "loss": 4.0}, {"epoch": 13, "loss": 2.5}]
+    )
+    usage = {"num_cpus": 4, "memory_total_kb": 1048576, "num_gpus": 1}
+    valohai_api.get(f"executions/{EXECUTION_ID}/aggregate_stats/").respond(
+        json={
+            "aggregate_stats": [
+                {
+                    "n_entries": 3,
+                    "avg": {**usage, "cpu_usage": 3.2, "memory_usage_kb": 524288, "gpu_usage": 0.02},
+                    "max": {**usage, "cpu_usage": 3.6, "memory_usage_kb": 786432, "gpu_usage": 0.05},
+                },
+                {
+                    "n_entries": 1,
+                    "avg": {**usage, "cpu_usage": 1.6, "memory_usage_kb": 262144, "gpu_usage": 0.1},
+                    "max": {**usage, "cpu_usage": 2.0, "memory_usage_kb": 262144, "gpu_usage": 0.3},
+                },
+            ],
+        }
+    )
+    valohai_api.get(f"executions/{EXECUTION_ID}/events/").respond(
+        json=events_page([
+            event("04.000000", "epoch 13"),
+            event("05.000000", "RuntimeError: CUDA out of memory", "stderr"),
+            event("05.100000", "container finished with return code 1", "status"),
+        ])
+    )
+    valohai_api.get(f"executions/{EXECUTION_ID}/outputs/").respond(
+        json=[{"id": "019a…", "name": "model.pt", "size": 1024, "url": "s3://acme/model.pt", "ctime": "…"}]
+    )
+
+    result = await call_get_execution_report(server, {"execution": EXECUTION_ID})
+
+    assert result == {
+        "execution": {**EXECUTION_HEADER, "status": "error"},
+        "what_ran": {
+            "commit": "4c305af",
+            "commit_description": "",
+            "commit_url": None,
+            "image": "python:3.14",
+            "environment": "GPU",
+            "environment_gpu_spec": "1x T4",
+            "environment_description": None,
+            "environment_spot": False,
+            "runtime_config": {},
+            "command": "python train.py --epochs=20",
+            "parameters": {"epochs": 20},
+            "inputs": [],
+        },
+        "outcome": {
+            "status": "error",
+            "status_detail": None,
+            "stderr_tail": ["2026-12-07T18:33:05.000000 [stderr] RuntimeError: CUDA out of memory"],
+            "status_tail": ["2026-12-07T18:33:05.100000 [status] container finished with return code 1"],
+        },
+        "timing": {
+            "created": "2026-12-07T18:32:52.647641Z",
+            "ended": "2026-12-07T18:35:29.979361Z",
+            "run_seconds": 20.3,
+            "total_seconds": 157.3,
+            "queued_seconds": 137.0,
+        },
+        "price_usd": 0.12,
+        "metrics": {"epoch": {"final": 13, "min": 1, "max": 13}, "loss": {"final": 2.82, "min": 2.5, "max": 4.0}},
+        "metrics_left_out": 0,
+        "metrics_omitted": 0,
+        "hardware": {
+            # weighted by the windows' sample counts: (3 * 3.2 + 1 * 1.6) / 4 = 2.8 busy CPUs of 4 = 70 %
+            "average": {
+                "cpus": 4,
+                "cpu_percent": 70.0,
+                "memory_mb": 448.0,
+                "memory_total_mb": 1024.0,
+                "gpus": 1,
+                "gpu_percent": 4.0,
+                "gpu_memory_mb": None,
+                "gpu_memory_total_mb": None,
+            },
+            "peak": {
+                "cpus": 4,
+                "cpu_percent": 90.0,
+                "memory_mb": 768.0,
+                "memory_total_mb": 1024.0,
+                "gpus": 1,
+                "gpu_percent": 30.0,
+                "gpu_memory_mb": None,
+                "gpu_memory_total_mb": None,
+            },
+            "hints": [
+                "The GPU was used 4.0 % on average: a CPU environment may do, at lower cost, or the code may not use "
+                "the GPU.",
+            ],
+        },
+        "outputs": [
+            {"name": "model.pt", "size_bytes": 1024, "datum_url": "datum://019a…", "url": "s3://acme/model.pt"}
+        ],
+        "outputs_total": 1,
+    }
+
+
+async def test_report_of_running_execution(server: ASGIServer, valohai_api: respx.MockRouter):
+    valohai_api.get(f"executions/{EXECUTION_ID}/").respond(json=EXECUTION_DETAIL)
+
+    with pytest.raises(ToolError, match=r"^NOT_FINISHED: Execution #3 is started, so there is no report yet\."):
+        await call_get_execution_report(server, {"execution": EXECUTION_ID})

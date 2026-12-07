@@ -10,7 +10,15 @@ from valohai_mcp.api import JSONObject, JSONValue, ValohaiAPI, ValohaiAPIError
 from valohai_mcp.auth import get_request_api
 from valohai_mcp.settings import Settings
 from valohai_mcp.tools.context import fetch_project, project_name
-from valohai_mcp.tools.executions import counter_from_reference, execution_id_from_reference, format_log_line
+from valohai_mcp.tools.executions import (
+    Metric,
+    WhatRan,
+    counter_from_reference,
+    describe_what_ran,
+    execution_id_from_reference,
+    format_log_line,
+    summarize_metrics,
+)
 from valohai_mcp.tools.projects import MAX_SCANNED_ENVIRONMENTS, CommitInfo, find_commit, summarize_commit
 
 #: How long to wait for Valohai to fetch the repository before starting; tool calls must stay well under 30 s.
@@ -27,6 +35,15 @@ DEFAULT_LOG_TAIL = 50
 STATUS_LOG_TAIL = 20
 MAX_STATUS_METRICS = 50
 UNFINISHED_STATUSES = {"created", "queued", "started", "stopping"}
+#: How many of the last stderr and status lines a report of a failed execution has.
+REPORT_STDERR_LINES = 50
+REPORT_STATUS_LINES = 10
+MAX_REPORT_OUTPUTS = 100
+#: Average GPU use under this, in percent, is reported as under-use.
+GPU_UNDERUSE_PERCENT = 10
+#: Average CPU or memory use under this, in percent, is reported as under-use.
+CPU_UNDERUSE_PERCENT = 10
+MEMORY_UNDERUSE_PERCENT = 10
 
 LogStream = Literal["stdout", "stderr", "status", "all"]
 
@@ -360,6 +377,49 @@ class ExecutionStatus(TypedDict):
     log: LogLines
 
 
+class Outcome(TypedDict):
+    status: str  # complete, error or stopped
+    status_detail: str | None
+    #: for an execution that didn't complete: the last stderr lines, and the last platform status lines (exit code)
+    stderr_tail: list[str]
+    status_tail: list[str]
+
+
+class Timing(TypedDict):
+    created: str
+    ended: str | None
+    run_seconds: float | None
+    total_seconds: float | None  # from creation to end
+    queued_seconds: float | None  # total minus run time: waiting for a machine, and setting it up
+
+
+class HardwareUse(TypedDict):
+    average: Hardware
+    peak: Hardware
+    hints: list[str]  # clear under-use, such as a GPU that was mostly idle
+
+
+class Output(TypedDict):
+    name: str
+    size_bytes: int
+    datum_url: str  # datum://<id>, what an execution's input takes
+    url: str  # where it is stored
+
+
+class ExecutionReport(TypedDict):
+    execution: ExecutionHeader
+    what_ran: WhatRan
+    outcome: Outcome
+    timing: Timing
+    price_usd: float
+    metrics: dict[str, Metric]  # each numeric metric's final, min and max value
+    metrics_left_out: int  # metadata keys whose values aren't numbers
+    metrics_omitted: int  # numeric metrics past the cap
+    hardware: HardwareUse | None  # None when the execution reported no stats
+    outputs: list[Output]
+    outputs_total: int
+
+
 class LogCursor(TypedDict):
     time: str  # the time of the last log event read
     seen: int  # how many events at that time were read; events can share a time
@@ -517,6 +577,116 @@ async def fetch_status(api: ValohaiAPI, execution_id: str, since_cursor: str | N
     }
 
 
+def average_hardware(windows: list[JSONObject]) -> tuple[JSONObject, JSONObject]:
+    """
+    The average and the maximum of each stat over aggregate stats windows, weighted by their sample counts.
+    The machine's size (CPU and GPU counts, total memory) isn't averaged: both give its maximum.
+    """
+    weights = [w.get("n_entries") or 1 for w in windows]  # left out by older workers
+    average: JSONObject = {}
+    peak: JSONObject = {}
+    for key in windows[0]["avg"]:
+        peak[key] = max(w["max"][key] for w in windows if key in w["max"])
+        if key.startswith("num_") or key.endswith("_total_kb"):
+            average[key] = peak[key]
+            continue
+        values = [(w["avg"][key], weight) for w, weight in zip(windows, weights, strict=True) if key in w["avg"]]
+        average[key] = sum(v * weight for v, weight in values) / sum(weight for _, weight in values)
+    return average, peak
+
+
+def hardware_hints(average: Hardware, environment_has_gpu: bool) -> list[str]:
+    hints = []
+    if environment_has_gpu and average["gpu_percent"] is not None and average["gpu_percent"] < GPU_UNDERUSE_PERCENT:
+        hints.append(
+            f"The GPU was used {average['gpu_percent']} % on average: a CPU environment may do, at lower cost, "
+            "or the code may not use the GPU."
+        )
+    if average["cpu_percent"] is not None and average["cpu_percent"] < CPU_UNDERUSE_PERCENT:
+        hints.append(f"The CPUs were used {average['cpu_percent']} % on average: a smaller machine may do.")
+    memory, total = average["memory_mb"], average["memory_total_mb"]
+    if memory is not None and total and memory / total * 100 < MEMORY_UNDERUSE_PERCENT:
+        hints.append(f"{memory} MB of {total} MB of memory was used on average: a smaller machine may do.")
+    return hints
+
+
+def summarize_hardware_use(aggregate_stats: JSONObject, environment_has_gpu: bool) -> HardwareUse | None:
+    # the API answers 204 No Content, read as {}, when the execution has no stats
+    windows = aggregate_stats.get("aggregate_stats")
+    if not windows:
+        return None
+    average, peak = (summarize_hardware(stats) for stats in average_hardware(windows))
+    return {"average": average, "peak": peak, "hints": hardware_hints(average, environment_has_gpu)}
+
+
+def seconds_between(start: str, end: str | None) -> float | None:
+    if end is None:
+        return None
+    return round((datetime.fromisoformat(end) - datetime.fromisoformat(start)).total_seconds(), 1)
+
+
+def summarize_timing(detail: JSONObject) -> Timing:
+    run, total = detail["duration"], seconds_between(detail["ctime"], detail["end_time"])
+    return {
+        "created": detail["ctime"],
+        "ended": detail["end_time"],
+        "run_seconds": round(run, 1) if run is not None else None,  # None for one stopped before it ran
+        "total_seconds": total,
+        "queued_seconds": round(total - run, 1) if total is not None and run is not None else None,
+    }
+
+
+def summarize_outcome(detail: JSONObject, events: list[JSONObject]) -> Outcome:
+    failed = detail["status"] != "complete"
+    stderr = [format_log_line(e) for e in events if e["stream"] == "stderr"] if failed else []
+    status = [format_log_line(e) for e in events if e["stream"] == "status"] if failed else []
+    return {
+        "status": detail["status"],
+        "status_detail": detail["status_detail"],
+        "stderr_tail": stderr[-REPORT_STDERR_LINES:],
+        "status_tail": status[-REPORT_STATUS_LINES:],
+    }
+
+
+def summarize_output(output: JSONObject) -> Output:
+    return {
+        "name": output["name"],
+        "size_bytes": output["size"],
+        "datum_url": f"datum://{output['id']}",
+        "url": output["url"],
+    }
+
+
+async def fetch_report(api: ValohaiAPI, execution_id: str) -> ExecutionReport:
+    detail = await api.get(f"executions/{execution_id}/")
+    if detail["status"] in UNFINISHED_STATUSES:
+        raise ToolError(
+            f"NOT_FINISHED: Execution #{detail['counter']} is {detail['status']}, so there is no report yet. Follow it "
+            "with get_execution_status, and ask for the report once finished is true."
+        )
+    stream, aggregate_stats, events, outputs = await asyncio.gather(
+        api.get(f"executions/{execution_id}/metadata/"),
+        api.get(f"executions/{execution_id}/aggregate_stats/"),
+        api.get(f"executions/{execution_id}/events/", {"limit": LOG_EVENTS_READ}),
+        api.get(f"executions/{execution_id}/outputs/"),
+    )
+    metrics, metrics_left_out, metrics_omitted = summarize_metrics(detail, stream, None)
+    return {
+        "execution": summarize_header(detail),
+        "what_ran": describe_what_ran(detail),
+        "outcome": summarize_outcome(detail, events["events"]),
+        "timing": summarize_timing(detail),
+        "price_usd": detail["price"],
+        "metrics": metrics,
+        "metrics_left_out": metrics_left_out,
+        "metrics_omitted": metrics_omitted,
+        "hardware": summarize_hardware_use(aggregate_stats, detail["environment"]["has_gpu"]),
+        # the outputs endpoint isn't paginated: it gives a list
+        "outputs": [summarize_output(o) for o in outputs[:MAX_REPORT_OUTPUTS]],
+        "outputs_total": len(outputs),
+    }
+
+
 def register(mcp: FastMCP, *, settings: Settings) -> None:
     @mcp.tool
     # its parameters are the tool's interface
@@ -616,3 +786,20 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         """
         api = get_request_api(settings)
         return await fetch_status(api, await resolve_execution_id(api, execution, project), since_cursor)
+
+    @mcp.tool
+    async def get_execution_report(execution: str, project: str | None = None) -> ExecutionReport:
+        """
+        Summarize a finished execution (complete, error or stopped), to report on it to the user: what ran (commit,
+        step, environment, parameters, inputs), the outcome (for a failure, the last stderr and status lines),
+        timing (queued, run and total time), price, each metric's final, min and max value, average and peak CPU,
+        memory and GPU use with hints of clear under-use, and the output files with their datum URLs.
+
+        For an execution that hasn't finished, it fails with NOT_FINISHED: follow it with get_execution_status.
+
+        Args:
+            execution: The execution's ID, URL or counter (#57 or 57, with project).
+            project: The project's ID, owner/name, URL or name; needed for a counter.
+        """
+        api = get_request_api(settings)
+        return await fetch_report(api, await resolve_execution_id(api, execution, project))
