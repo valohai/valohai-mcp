@@ -1,6 +1,5 @@
 import asyncio
 from dataclasses import dataclass
-from http import HTTPStatus
 from typing import Literal, TypedDict
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -292,13 +291,9 @@ async def fetch_previous_execution_id(api: ValohaiAPI, other: JSONObject, *, cre
 
 
 async def fetch_stats(api: ValohaiAPI, execution_id: str) -> JSONObject | None:
-    """An execution's resource usage stats, if recorded."""
-    try:
-        return await api.get(f"executions/{execution_id}/stats/")
-    except ValohaiAPIError as error:
-        if error.status_code != HTTPStatus.NO_CONTENT:
-            raise
-        return None
+    """An execution's resource usage stats (`{"stats": …}`), or None when it recorded none."""
+    # the API answers 204 No Content, read as {}, when the execution has no stats
+    return await api.get(f"executions/{execution_id}/stats/") or None
 
 
 def describe_resource(

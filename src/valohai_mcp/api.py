@@ -9,10 +9,15 @@ type QueryParams = dict[str, str | int | list[str]]  # a list repeats the parame
 
 REQUEST_TIMEOUT_SECONDS = 30
 
+READ_ONLY_HINT = (
+    "The Valohai token is read-only. To make changes, sign in to Valohai again and approve full access (scope "
+    "`api`), or in token mode start the server with a VALOHAI_TOKEN that isn't read-only."
+)
+
 
 class ValohaiAPIError(ToolError):
-    def __init__(self, path: str, status_code: int, body: str, hint: str | None = None) -> None:
-        message = f"Valohai API request GET {path} failed with HTTP {status_code}: {body}"
+    def __init__(self, method: str, path: str, status_code: int, body: str, hint: str | None = None) -> None:
+        message = f"Valohai API request {method} {path} failed with HTTP {status_code}: {body}"
         super().__init__(f"{message}\n{hint}" if hint else message)
         self.status_code = status_code
 
@@ -27,16 +32,29 @@ class ValohaiAPI:
     auth_error_hint: str | None = None
 
     async def get(self, path: str, params: QueryParams | None = None) -> JSONObject:
+        return await self.request("GET", path, params=params)
+
+    async def post(self, path: str, body: JSONObject, params: QueryParams | None = None) -> JSONObject:
+        """POST `body` as JSON. This changes data, so a read-only token is refused."""
+        return await self.request("POST", path, params=params, body=body)
+
+    async def request(
+        self, method: str, path: str, *, params: QueryParams | None = None, body: JSONObject | None = None
+    ) -> JSONObject:
         async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT_SECONDS) as client:
-            resp = await client.get(
+            resp = await client.request(
+                method,
                 f"{self.base_url}/api/v0/{path}",
                 params=params,
+                json=body,
                 headers={"Authorization": f"Token {self.token}"},
             )
-        if resp.status_code != 200:
-            hint = self.auth_error_hint if error_code(resp) == "authentication_failed" else None
-            raise ValohaiAPIError(path, resp.status_code, resp.text, hint)
-        return resp.json()
+        if not resp.is_success:
+            code = error_code(resp)
+            hint = {"authentication_failed": self.auth_error_hint, "token_read_only": READ_ONLY_HINT}.get(code)
+            raise ValohaiAPIError(method, path, resp.status_code, resp.text, hint)
+        # 204 No Content, such as an execution's stats before it has any
+        return resp.json() if resp.content else {}
 
 
 def error_code(resp: httpx.Response) -> str | None:
