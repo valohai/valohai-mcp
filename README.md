@@ -12,7 +12,7 @@ claude mcp add --transport http valohai https://mcp.valohai.com/mcp
 
 Then run `/mcp` in Claude Code, choose `valohai` and sign in to Valohai. Ask "find my latest failed execution and explain what happened", or run `/mcp__valohai__explain_latest_failure`.
 
-Signing in gives the server a Valohai access token. A read-only token (`token:read` scope) can't change data; a full one (`token` scope) can. The tools see only what you can see in Valohai.
+Signing in gives the server a Valohai access token. A read-only token (`api:read` scope) can't change data; a full one (`api` scope) can. The tools see only what you can see in Valohai.
 
 ## Run it locally
 

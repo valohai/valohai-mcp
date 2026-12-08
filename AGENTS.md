@@ -31,7 +31,7 @@ In token mode (`VALOHAI_TOKEN` is set), the server has no auth provider and the 
 - One area per tools module. Tools fetch, then reduce: return only what a model needs to answer, in a `TypedDict` (this is also the output schema clients see). Bound everything that can grow, such as log lines, list lengths and line lengths, with module constants.
 - Fetch independent resources in parallel (`asyncio.gather`).
 - Tool docstrings are the documentation the model reads. Say what the tool returns and when to use it instead of another tool.
-- Read tools first. A tool that changes data must say so in its docstring, and it can only work with a `token`-scope token. Plan any write tool in an issue before building it.
+- Read tools first. A tool that changes data must say so in its docstring, and it can only work with an `api`-scope token. Plan any write tool in an issue before building it.
 - API responses are external input: access the fields tools rely on directly (`d["key"]`). For a field the API can return as null, handle `None` explicitly and say why in a comment.
 - Errors reach the model as `ToolError` messages. Say what failed and how to fix it.
 
