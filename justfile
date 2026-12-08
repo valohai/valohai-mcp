@@ -12,8 +12,8 @@ setup:
 serve:
     uv run --active valohai-mcp
 
-# run the OAuth dev client against a running server; scope is token:read or token
-dev-client scope="token:read":
+# run the OAuth dev client against a running server; scope is api:read or api
+dev-client scope="api:read":
     uv run --active dev/oauth_client.py {{scope}}
 
 # run the tests

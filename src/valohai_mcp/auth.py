@@ -5,8 +5,8 @@ from pydantic import AnyHttpUrl, ConfigDict, TypeAdapter
 from valohai_mcp.api import ValohaiAPI, ValohaiAPIError
 from valohai_mcp.settings import Settings
 
-#: `token:read` issues a read-only API token, `token` a full one (see Valohai's OIDC provider).
-SCOPES = ["token:read", "token"]
+#: `api:read` issues a read-only API token, `api` a full one (see Valohai's OIDC provider).
+SCOPES = ["api:read", "api"]
 
 #: Keeps `https://app.valohai.com` as is, as the MCP SDK's metadata model does. Plain `AnyHttpUrl` would add a
 #: trailing slash, and clients compare the authorization server URL to Valohai's issuer exactly (RFC 8414).

@@ -2,8 +2,8 @@
 Exercise a running server the way an MCP client does: discovery, dynamic client registration and
 a browser login on Valohai (PKCE), then call the tools.
 
-    uv run dev/oauth_client.py               # scope token:read (read-only API token)
-    uv run dev/oauth_client.py token         # scope token (full API token)
+    uv run dev/oauth_client.py               # scope api:read (read-only API token)
+    uv run dev/oauth_client.py api           # scope api (full API token)
 """
 
 import asyncio
@@ -29,4 +29,4 @@ async def main(scope: str) -> None:
         print((await client.call_tool("get_execution_failure_details", {})).structured_content)
 
 
-asyncio.run(main(sys.argv[1] if len(sys.argv) > 1 else "token:read"))
+asyncio.run(main(sys.argv[1] if len(sys.argv) > 1 else "api:read"))
