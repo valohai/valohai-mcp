@@ -134,13 +134,7 @@ async def fetch_current_user_id(api: ValohaiAPI) -> int:
     return me["id"]
 
 
-async def fetch_executions(
-    api: ValohaiAPI,
-    *,
-    filters: ExecutionFilters,
-    limit: int,
-    offset: int = 0,
-) -> list[ExecutionSummary]:
+def execution_query_params(filters: ExecutionFilters, limit: int, offset: int) -> QueryParams:
     params: QueryParams = {
         "ordering": "-ctime",
         "limit": min(max(limit, 1), MAX_LISTED_EXECUTIONS),
@@ -158,7 +152,17 @@ async def fetch_executions(
         params["step"] = step
     if (ctime_before := filters.get("ctime_before")) is not None:
         params["ctime_before"] = ctime_before
-    body = await api.get("executions/", params)
+    return params
+
+
+async def fetch_executions(
+    api: ValohaiAPI,
+    *,
+    filters: ExecutionFilters,
+    limit: int,
+    offset: int = 0,
+) -> list[ExecutionSummary]:
+    body = await api.get("executions/", execution_query_params(filters, limit, offset))
     return [summarize_execution(e) for e in body["results"]]
 
 

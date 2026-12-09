@@ -47,6 +47,21 @@ EXECUTION_DETAIL = {
     "cumulative_metadata": None,
 }
 
+EXECUTION_SUMMARY = {
+    "id": EXECUTION_ID,
+    "counter": 4,
+    "title": "GPU check",
+    "step": "train",
+    "status": "error",
+    "status_detail": None,
+    "project": EXECUTION["project"],
+    "creator": "alice",
+    "created": "2026-11-10T08:18:15.688684Z",
+    "ended": "2026-11-10T08:18:26.085289Z",
+    "duration_seconds": 10.26,
+    "web_url": WEB_URL,
+}
+
 
 @pytest.mark.parametrize(
     ("tool_arguments", "expected_status_query"),
@@ -74,24 +89,7 @@ async def test_list_executions(
         "creator": "1",
         **expected_status_query,
     }
-    assert result.structured_content == {
-        "result": [
-            {
-                "id": EXECUTION_ID,
-                "counter": 4,
-                "title": "GPU check",
-                "step": "train",
-                "status": "error",
-                "status_detail": None,
-                "project": EXECUTION["project"],
-                "creator": "alice",
-                "created": "2026-11-10T08:18:15.688684Z",
-                "ended": "2026-11-10T08:18:26.085289Z",
-                "duration_seconds": 10.26,
-                "web_url": WEB_URL,
-            },
-        ],
-    }
+    assert result.structured_content == {"result": [EXECUTION_SUMMARY]}
 
 
 async def test_list_executions_by_step(server: ASGIServer, valohai_api: respx.MockRouter):
