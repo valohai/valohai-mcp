@@ -6,7 +6,7 @@ from uuid import UUID
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 
-from valohai_mcp.api import JSONObject, JSONValue, QueryParams, ValohaiAPI
+from valohai_mcp.api import JSONObject, JSONValue, QueryParams, ValohaiAPI, ValohaiAPIError
 from valohai_mcp.auth import get_request_api
 from valohai_mcp.settings import Settings
 
@@ -249,6 +249,25 @@ async def fetch_previous_execution_id(api: ValohaiAPI, other: JSONObject, *, cre
     )
 
 
+async def fetch_compared_execution(
+    api: ValohaiAPI, execution_id: str, *, side: str, reference: str
+) -> tuple[JSONObject, JSONObject]:
+    """The detail and metadata stream of one side (`side`, given as `reference`) of a comparison."""
+    try:
+        detail, stream = await asyncio.gather(
+            api.get(f"executions/{execution_id}/"),
+            api.get(f"executions/{execution_id}/metadata/"),
+        )
+    except ValohaiAPIError as error:
+        if error.status_code != 404:
+            raise
+        raise ToolError(
+            f"Execution \"{reference}\" ({side}) wasn't found, or you don't have access to it. "
+            "Check the ID, URL or counter, and project_id for a counter."
+        ) from error
+    return detail, stream
+
+
 def describe_what_ran(detail: JSONObject) -> WhatRan:
     """
     What an execution ran, from its detail:
@@ -427,25 +446,21 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         if baseline == "previous":
             # the baseline depends on the candidate, so they're fetched one after the other
             candidate_id = await fetch_execution_id(api, candidate, project_id, creator=creator)
-            candidate_detail, candidate_stream = await asyncio.gather(
-                api.get(f"executions/{candidate_id}/"),
-                api.get(f"executions/{candidate_id}/metadata/"),
+            candidate_detail, candidate_stream = await fetch_compared_execution(
+                api, candidate_id, side="candidate", reference=candidate
             )
             baseline_id = await fetch_previous_execution_id(api, candidate_detail, creator=creator)
-            baseline_detail, baseline_stream = await asyncio.gather(
-                api.get(f"executions/{baseline_id}/"),
-                api.get(f"executions/{baseline_id}/metadata/"),
+            baseline_detail, baseline_stream = await fetch_compared_execution(
+                api, baseline_id, side="baseline", reference=baseline
             )
         else:
             baseline_id, candidate_id = await asyncio.gather(
                 fetch_execution_id(api, baseline, project_id, creator=creator),
                 fetch_execution_id(api, candidate, project_id, creator=creator),
             )
-            baseline_detail, candidate_detail, baseline_stream, candidate_stream = await asyncio.gather(
-                api.get(f"executions/{baseline_id}/"),
-                api.get(f"executions/{candidate_id}/"),
-                api.get(f"executions/{baseline_id}/metadata/"),
-                api.get(f"executions/{candidate_id}/metadata/"),
+            (baseline_detail, baseline_stream), (candidate_detail, candidate_stream) = await asyncio.gather(
+                fetch_compared_execution(api, baseline_id, side="baseline", reference=baseline),
+                fetch_compared_execution(api, candidate_id, side="candidate", reference=candidate),
             )
         baseline_metrics, baseline_metrics_left_out, baseline_metrics_omitted = summarize_metrics(
             baseline_detail, baseline_stream, metric_keys

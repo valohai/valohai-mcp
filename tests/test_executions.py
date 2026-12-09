@@ -630,3 +630,23 @@ async def test_compare_without_latest(server: ASGIServer, valohai_api: respx.Moc
             await client.call_tool("compare_executions", {"baseline": BASELINE_ID})
 
     assert "latest" in str(error.value), "the message names the reference"
+
+
+async def test_compare_execution_not_found(server: ASGIServer, valohai_api: respx.MockRouter):
+    """A missing or inaccessible execution is named by its side and reference; the API answers 404 for both."""
+    mock_detail(valohai_api, BASELINE)
+    path_id = f"{EXECUTION['project']}:57"
+    # from the local API
+    not_found = {"message": "Not found.", "code": "not_found"}
+    valohai_api.get(f"executions/{path_id}/").respond(404, json=not_found)
+    valohai_api.get(f"executions/{path_id}/metadata/").respond(404, json=not_found)
+    arguments = {"baseline": BASELINE_ID, "candidate": "#57", "project_id": EXECUTION["project"]}
+
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        with pytest.raises(ToolError) as error:
+            await client.call_tool("compare_executions", arguments)
+
+    message = str(error.value)
+    assert "#57" in message, "the message names the reference"
+    assert "candidate" in message, "the message names the side"
+    assert "access" in message, "the message says the execution may exist but be inaccessible"
