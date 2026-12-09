@@ -58,6 +58,8 @@ EXECUTION_DETAIL = {
     "runtime_config": {"autorestart": False, "ignore_purged_datums": False},
     "cumulative_metadata": None,
 }
+# the API gives input sources only when asked for, so detail mocks answer only requests that ask
+DETAIL_PARAMS = {"include": "input_sources"}
 
 
 @pytest.mark.parametrize(
@@ -123,7 +125,7 @@ async def test_list_executions_by_step(server: ASGIServer, valohai_api: respx.Mo
 
 async def test_latest_failure_details(server: ASGIServer, valohai_api: respx.MockRouter):
     list_route = valohai_api.get("executions/").respond(json={"next": None, "previous": None, "results": [EXECUTION]})
-    valohai_api.get(f"executions/{EXECUTION_ID}/").respond(json=EXECUTION_DETAIL)
+    valohai_api.get(f"executions/{EXECUTION_ID}/", params=DETAIL_PARAMS).respond(json=EXECUTION_DETAIL)
     valohai_api.get(f"executions/{EXECUTION_ID}/status-events/").respond(
         json={
             "total": 1,
@@ -216,7 +218,7 @@ async def test_latest_failure_details(server: ASGIServer, valohai_api: respx.Moc
 )
 async def test_failure_details_by_url(server: ASGIServer, valohai_api: respx.MockRouter, url: str):
     """The execution can be given as its URL."""
-    valohai_api.get(f"executions/{EXECUTION_ID}/").respond(json=EXECUTION_DETAIL)
+    valohai_api.get(f"executions/{EXECUTION_ID}/", params=DETAIL_PARAMS).respond(json=EXECUTION_DETAIL)
     valohai_api.get(f"executions/{EXECUTION_ID}/status-events/").respond(json={"total": 0, "status_events": []})
     valohai_api.get(f"executions/{EXECUTION_ID}/alerts/").respond(json=[])
     valohai_api.get(f"executions/{EXECUTION_ID}/events/").respond(
@@ -234,7 +236,7 @@ async def test_failure_details_by_counter(server: ASGIServer, valohai_api: respx
     """The execution can be given as its counter in a project."""
     # the API takes <project ID>:<counter> wherever it takes an execution's ID
     execution = f"{EXECUTION['project']}:4"
-    valohai_api.get(f"executions/{execution}/").respond(json=EXECUTION_DETAIL)
+    valohai_api.get(f"executions/{execution}/", params=DETAIL_PARAMS).respond(json=EXECUTION_DETAIL)
     valohai_api.get(f"executions/{execution}/status-events/").respond(json={"total": 0, "status_events": []})
     valohai_api.get(f"executions/{execution}/alerts/").respond(json=[])
     valohai_api.get(f"executions/{execution}/events/").respond(
@@ -290,7 +292,7 @@ def mock_detail(
     and its metadata stream (empty by default).
     """
     detail = {**EXECUTION_DETAIL, "id": execution["id"], "counter": execution["counter"], **fields}
-    valohai_api.get(f"executions/{path_id or execution['id']}/").respond(json=detail)
+    valohai_api.get(f"executions/{path_id or execution['id']}/", params=DETAIL_PARAMS).respond(json=detail)
     valohai_api.get(f"executions/{path_id or execution['id']}/metadata/").respond(json=metadata or [])
 
 
