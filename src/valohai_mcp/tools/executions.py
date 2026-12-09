@@ -397,15 +397,16 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         offset: int = 0,
     ) -> ExecutionPage:
         """
-        Find executions in a project that used an exact input datum, newest first, across all creators and
-        statuses, including failed runs.
+        Find executions in project_id that specified the datum URI directly as an input, newest first.
+        Results cover all creators and statuses, including failed runs, but exclude runs that used the datum
+        only through a dataset, model version, wildcard, storage URL or metadata query.
 
         Pass next_offset as offset until next_offset is null. Deduplicate by execution ID across pages.
         Pages aren't a snapshot: changes to the matching runs can shift later pages.
 
         Args:
-            datum: The input datum's ID (UUID) or its datum:// reference.
-            project_id: The ID (UUID) of the project to search.
+            datum: The input datum's ID (UUID) or datum://<UUID>; datum aliases aren't supported.
+            project_id: Search only this project, given by its ID (UUID).
             limit: How many API rows to ask for, at most 50. The page may contain fewer unique executions.
             offset: Where to start: 0 for the first page, then the previous page's next_offset.
         """
