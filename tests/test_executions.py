@@ -41,7 +41,19 @@ EXECUTION_DETAIL = {
     "command": "python train.py {parameters}",
     "interpolated_command": "python train.py --device=cuda",
     "parameters": {"device": "cuda"},
-    "inputs": [{"name": "cifar10", "urls": ["https://example.com/cifar-10-python.tar.gz"]}],
+    "inputs": [
+        {
+            "name": "cifar10",
+            "urls": ["https://example.com/cifar-10-python.tar.gz"],
+            # a plain URL input's source has no ID
+            "sources": [
+                {
+                    "uri": "https://example.com/cifar-10-python.tar.gz",
+                    "urls": ["https://example.com/cifar-10-python.tar.gz"],
+                },
+            ],
+        },
+    ],
     "price": 0.0,
     "runtime_config": {"autorestart": False, "ignore_purged_datums": False},
     "cumulative_metadata": None,
@@ -178,7 +190,13 @@ async def test_latest_failure_details(server: ASGIServer, valohai_api: respx.Moc
             "runtime_config": {"autorestart": False, "ignore_purged_datums": False},
             "command": "python train.py --device=cuda",
             "parameters": {"device": "cuda"},
-            "inputs": [{"name": "cifar10", "urls": ["https://example.com/cifar-10-python.tar.gz"]}],
+            "inputs": [
+                {
+                    "name": "cifar10",
+                    "urls": ["https://example.com/cifar-10-python.tar.gz"],
+                    "sources": [{"uri": "https://example.com/cifar-10-python.tar.gz"}],
+                },
+            ],
         },
         "alerts": [],
         "status_log": ["2026-11-10T08:18:26.032000 [status] container finished with return code 1"],
