@@ -107,6 +107,61 @@ async def test_list_executions_by_step(server: ASGIServer, valohai_api: respx.Mo
     }
 
 
+DATUM_ID = "0192f0a1-2b3c-7d4e-8f90-123456789abc"
+BOB_EXECUTION_ID = "01a1c501-0000-7000-8000-000000000000"
+BOB_WEB_URL = f"https://valohai.test/p/alice/gpu-test/execution/{BOB_EXECUTION_ID}/"
+BOB_EXECUTION = {
+    **EXECUTION,
+    "id": BOB_EXECUTION_ID,
+    "counter": 3,
+    "status": "complete",
+    "creator_name": "bob",
+    "urls": {"display": BOB_WEB_URL},
+}
+BOB_SUMMARY = {
+    **EXECUTION_SUMMARY,
+    "id": BOB_EXECUTION_ID,
+    "counter": 3,
+    "status": "complete",
+    "creator": "bob",
+    "web_url": BOB_WEB_URL,
+}
+
+
+async def test_find_executions_by_input(server: ASGIServer, valohai_api: respx.MockRouter):
+    list_route = valohai_api.get("executions/").mock(
+        side_effect=[
+            httpx.Response(
+                200, json={"results": [EXECUTION] * 50, "next": "https://valohai.test/api/v0/executions/?offset=50"}
+            ),
+            httpx.Response(200, json={"results": [BOB_EXECUTION], "next": None}),
+        ],
+    )
+
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        first_page = await client.call_tool(
+            "find_executions_by_input",
+            {"datum": f"datum://{DATUM_ID}", "project_id": EXECUTION["project"], "limit": 500},
+        )
+        last_page = await client.call_tool(
+            "find_executions_by_input",
+            {"datum": DATUM_ID, "project_id": EXECUTION["project"], "limit": 500, "offset": 50},
+        )
+
+    first_query, last_query = (dict(call.request.url.params) for call in list_route.calls)
+    common_query = {
+        "ordering": "-ctime",
+        "limit": "50",
+        "no_count": "1",
+        "project": EXECUTION["project"],
+        "using_datum": DATUM_ID,
+    }
+    assert first_query == common_query
+    assert last_query == {**common_query, "offset": "50"}
+    assert first_page.structured_content == {"executions": [EXECUTION_SUMMARY], "next_offset": 50}
+    assert last_page.structured_content == {"executions": [BOB_SUMMARY], "next_offset": None}
+
+
 async def test_latest_failure_details(server: ASGIServer, valohai_api: respx.MockRouter):
     list_route = valohai_api.get("executions/").respond(json={"next": None, "previous": None, "results": [EXECUTION]})
     valohai_api.get(f"executions/{EXECUTION_ID}/").respond(json=EXECUTION_DETAIL)

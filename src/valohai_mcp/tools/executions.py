@@ -40,6 +40,11 @@ class ExecutionSummary(TypedDict):
     web_url: str
 
 
+class ExecutionPage(TypedDict):
+    executions: list[ExecutionSummary]
+    next_offset: int | None
+
+
 class ExecutionFilters(TypedDict, total=False):
     """Query parameters of the executions endpoint that narrow the list; None means unset."""
 
@@ -48,6 +53,7 @@ class ExecutionFilters(TypedDict, total=False):
     status: ExecutionStatus | None
     step: str | None
     ctime_before: str | None
+    using_datum: str | None
 
 
 class WhatRan(TypedDict):
@@ -152,6 +158,8 @@ def execution_query_params(filters: ExecutionFilters, limit: int, offset: int) -
         params["step"] = step
     if (ctime_before := filters.get("ctime_before")) is not None:
         params["ctime_before"] = ctime_before
+    if (using_datum := filters.get("using_datum")) is not None:
+        params["using_datum"] = using_datum
     return params
 
 
@@ -164,6 +172,15 @@ async def fetch_executions(
 ) -> list[ExecutionSummary]:
     body = await api.get("executions/", execution_query_params(filters, limit, offset))
     return [summarize_execution(e) for e in body["results"]]
+
+
+def datum_id_from_reference(reference: str) -> str:
+    try:
+        return str(UUID(reference.removeprefix("datum://")))
+    except ValueError:
+        raise ToolError(
+            f"{reference!r} doesn't refer to a datum. Give the datum's ID (UUID) or its datum:// reference."
+        ) from None
 
 
 def execution_id_from_reference(reference: str) -> str:
@@ -371,6 +388,36 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
             filters={"creator": creator, "project": project_id, "status": status, "step": step},
             limit=limit,
         )
+
+    @mcp.tool
+    async def find_executions_by_input(
+        datum: str,
+        project_id: UUID,
+        limit: int = 10,
+        offset: int = 0,
+    ) -> ExecutionPage:
+        """
+        Find executions in a project that used an exact input datum, newest first, across all creators and
+        statuses, including failed runs.
+
+        Pass next_offset as offset until next_offset is null. Deduplicate by execution ID across pages.
+        Pages aren't a snapshot: changes to the matching runs can shift later pages.
+
+        Args:
+            datum: The input datum's ID (UUID) or its datum:// reference.
+            project_id: The ID (UUID) of the project to search.
+            limit: How many API rows to ask for, at most 50. The page may contain fewer unique executions.
+            offset: Where to start: 0 for the first page, then the previous page's next_offset.
+        """
+        api = get_request_api(settings)
+        filters: ExecutionFilters = {"project": str(project_id), "using_datum": datum_id_from_reference(datum)}
+        body = await api.get("executions/", execution_query_params(filters, limit, offset))
+        rows = body["results"]
+        return {
+            "executions": list({row["id"]: summarize_execution(row) for row in rows}.values()),
+            # The API paginates raw rows, so advance before deduplication.
+            "next_offset": offset + len(rows) if body["next"] is not None else None,
+        }
 
     @mcp.tool
     async def get_execution_failure_details(
