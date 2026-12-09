@@ -414,9 +414,10 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         filters: ExecutionFilters = {"project": str(project_id), "using_datum": datum_id_from_reference(datum)}
         body = await api.get("executions/", execution_query_params(filters, limit, offset))
         rows = body["results"]
+        unique_rows = {row["id"]: row for row in rows}
         return {
-            "executions": list({row["id"]: summarize_execution(row) for row in rows}.values()),
-            # The API paginates raw rows, so advance before deduplication.
+            "executions": [summarize_execution(row) for row in unique_rows.values()],
+            # The API paginates raw rows, so advance by their count.
             "next_offset": offset + len(rows) if body["next"] is not None else None,
         }
 
