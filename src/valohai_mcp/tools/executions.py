@@ -62,7 +62,7 @@ class WhatRan(TypedDict):
     runtime_config: JSONValue  # resources and options the run asked for, such as Kubernetes devices or Slurm gpus
     command: str
     parameters: JSONValue
-    inputs: JSONValue
+    inputs: list[JSONObject]
 
 
 class LogTail(TypedDict):
@@ -255,7 +255,7 @@ async def fetch_compared_execution(
     """The detail and metadata stream of one side (`side`, given as `reference`) of a comparison."""
     try:
         detail, stream = await asyncio.gather(
-            api.get(f"executions/{execution_id}/"),
+            api.get(f"executions/{execution_id}/", {"include": "input_sources"}),
             api.get(f"executions/{execution_id}/metadata/"),
         )
     except ValohaiAPIError as error:
@@ -288,8 +288,19 @@ def describe_what_ran(detail: JSONObject) -> WhatRan:
         "runtime_config": detail["runtime_config"],
         "command": interpolated_command if interpolated_command is not None else detail["command"],
         "parameters": detail["parameters"],
-        "inputs": detail["inputs"],
+        "inputs": describe_inputs(detail["inputs"]),
     }
+
+
+def describe_inputs(inputs: list[JSONObject]) -> list[JSONObject]:
+    """An execution's inputs, with each source's URLs left out: they repeat the input's own."""
+    return [
+        # sources are given only when asked for with include=input_sources
+        {**input_, "sources": [{k: v for k, v in source.items() if k != "urls"} for source in input_["sources"]]}
+        if "sources" in input_
+        else input_
+        for input_ in inputs
+    ]
 
 
 def is_number(value: JSONValue) -> bool:
@@ -336,7 +347,7 @@ def summarize_metrics(
 
 async def fetch_failure_details(api: ValohaiAPI, execution_id: str) -> FailureDetails:
     detail, status_events, alerts, events = await asyncio.gather(
-        api.get(f"executions/{execution_id}/"),
+        api.get(f"executions/{execution_id}/", {"include": "input_sources"}),
         api.get(f"executions/{execution_id}/status-events/", {"limit": STATUS_LOG_LINES}),
         api.get(f"executions/{execution_id}/alerts/"),
         api.get(f"executions/{execution_id}/events/", {"limit": LOG_TAIL_LINES}),
@@ -394,7 +405,7 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
     ) -> FailureDetails:
         """
         Collect what is needed to explain why an execution failed:
-        what was run (step, command, image, environment, runtime config, parameters, inputs),
+        what was run (step, command, image, environment, runtime config, parameters, inputs with their sources),
         the platform status log (setup, container exit code),
         alerts, and the end of the stdout/stderr log.
 
@@ -423,10 +434,12 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         """
         Compare two executions side by side:
         for each, which execution it is (step, status, duration),
-        what it ran (commit, image, environment, runtime config, command, parameters and inputs)
+        what it ran (commit, image, environment, runtime config, command, parameters and inputs with their sources)
         its price in USD (an estimate while it runs),
         and its numeric metrics: each one's final value, min and max (metrics_left_out counts other metadata keys).
         Metrics are capped per execution; metrics_omitted counts the numeric metrics past the cap.
+        An input's sources name the datum, dataset version or model version it came from:
+        a different ID under the same input name means different data.
         Without arguments, compares the current user's latest execution with the previous one.
 
         Args:

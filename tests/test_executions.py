@@ -361,6 +361,26 @@ async def test_compare_runtime_config(server: ASGIServer, valohai_api: respx.Moc
     assert result.structured_content["baseline"]["what_ran"]["runtime_config"] == runtime_config
 
 
+async def test_compare_input_sources(server: ASGIServer, valohai_api: respx.MockRouter):
+    """Each input includes its sources, whose IDs tell whether two runs read the same data."""
+    # from the local API
+    datum_uri = "datum://01a25027-f6fb-d094-3ba2-5cc38e1c1963"
+    source = {"uri": datum_uri, "datum_id": "01a25027-f6fb-d094-3ba2-5cc38e1c1963", "urls": [datum_uri]}
+    mock_detail(valohai_api, BASELINE, inputs=[{"name": "dataset", "urls": [datum_uri], "sources": [source]}])
+    mock_detail(valohai_api, CANDIDATE)
+
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        result = await client.call_tool("compare_executions", {"baseline": BASELINE_ID, "candidate": CANDIDATE_ID})
+
+    assert result.structured_content["baseline"]["what_ran"]["inputs"] == [
+        {
+            "name": "dataset",
+            "urls": [datum_uri],
+            "sources": [{"uri": datum_uri, "datum_id": "01a25027-f6fb-d094-3ba2-5cc38e1c1963"}],
+        },
+    ]
+
+
 async def test_compare_final_metrics(server: ASGIServer, valohai_api: respx.MockRouter):
     """Each side includes the final value of each numeric metric, and how many other metadata keys were left out."""
     # from a local test run, trimmed
