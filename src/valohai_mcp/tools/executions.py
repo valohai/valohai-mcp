@@ -176,10 +176,10 @@ async def fetch_executions(
 
 def datum_id_from_reference(reference: str) -> str:
     try:
-        return str(UUID(reference.removeprefix("datum://")))
+        return str(UUID(reference.strip().removeprefix("datum://")))
     except ValueError:
         raise ToolError(
-            f"{reference!r} doesn't refer to a datum. Give the datum's ID (UUID) or its datum:// reference."
+            f"{reference!r} doesn't refer to a datum. Give the datum's ID (UUID) or a datum://<UUID> reference."
         ) from None
 
 

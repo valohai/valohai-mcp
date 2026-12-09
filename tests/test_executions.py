@@ -138,14 +138,13 @@ async def test_find_executions_by_input(server: ASGIServer, valohai_api: respx.M
         ],
     )
 
+    search = {"project_id": EXECUTION["project"], "limit": 500}
     async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
-        first_page = await client.call_tool(
-            "find_executions_by_input",
-            {"datum": f"datum://{DATUM_ID}", "project_id": EXECUTION["project"], "limit": 500},
-        )
+        first_page = await client.call_tool("find_executions_by_input", {**search, "datum": f" datum://{DATUM_ID} "})
+        assert first_page.structured_content == {"executions": [EXECUTION_SUMMARY], "next_offset": 50}
         last_page = await client.call_tool(
             "find_executions_by_input",
-            {"datum": DATUM_ID, "project_id": EXECUTION["project"], "limit": 500, "offset": 50},
+            {**search, "datum": f"\t{DATUM_ID}\n", "offset": first_page.structured_content["next_offset"]},
         )
 
     first_query, last_query = (dict(call.request.url.params) for call in list_route.calls)
@@ -158,7 +157,6 @@ async def test_find_executions_by_input(server: ASGIServer, valohai_api: respx.M
     }
     assert first_query == common_query
     assert last_query == {**common_query, "offset": "50"}
-    assert first_page.structured_content == {"executions": [EXECUTION_SUMMARY], "next_offset": 50}
     assert last_page.structured_content == {"executions": [BOB_SUMMARY], "next_offset": None}
 
 
