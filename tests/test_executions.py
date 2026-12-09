@@ -381,7 +381,7 @@ async def test_compare_runtime_config(server: ASGIServer, valohai_api: respx.Moc
 
 async def test_compare_input_sources(server: ASGIServer, valohai_api: respx.MockRouter):
     """
-    Each input includes its sources, whose IDs tell whether two runs read the same data,
+    Each input includes its sources, whose IDs show where its data came from,
     and whose URIs keep the original wildcard or template;
     sources of plain URLs are left out, since they only repeat the URL.
     """

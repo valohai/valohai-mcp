@@ -452,8 +452,10 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         its price in USD (an estimate while it runs),
         and its numeric metrics: each one's final value, min and max (metrics_left_out counts other metadata keys).
         Metrics are capped per execution; metrics_omitted counts the numeric metrics past the cap.
-        An input's sources name the datum, dataset version or model version it came from:
-        a different ID under the same input name means different data.
+        An input's sources name the datum, dataset version or model version it came from,
+        or the wildcard or parameter template its URLs were expanded from.
+        The same ID means the same data, but two versions can hold the same files:
+        compare the input's urls before saying its files changed.
         Without arguments, compares the current user's latest execution with the previous one.
 
         Args:
