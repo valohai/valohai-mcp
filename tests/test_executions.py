@@ -381,16 +381,23 @@ async def test_compare_runtime_config(server: ASGIServer, valohai_api: respx.Moc
 
 async def test_compare_input_sources(server: ASGIServer, valohai_api: respx.MockRouter):
     """
-    Each input includes its sources, whose IDs tell whether two runs read the same data;
+    Each input includes its sources, whose IDs tell whether two runs read the same data,
+    and whose URIs keep the original wildcard or template;
     sources of plain URLs are left out, since they only repeat the URL.
     """
     # from the local API
     datum_uri = "datum://01a25027-f6fb-d094-3ba2-5cc38e1c1963"
     source = {"uri": datum_uri, "datum_id": "01a25027-f6fb-d094-3ba2-5cc38e1c1963", "urls": [datum_uri]}
     s3_url = "s3://valohai-data-dev/tero/data/01JGN/01JGNMFW6R00GW0X476W5TVBFE/upload/test_file.Qc.txt"
+    wildcard = "s3://valohai-tero-dev-2/tero-dataset/*"
+    matched = [
+        "s3://valohai-tero-dev-2/tero-dataset/dir-1/lorem.txt",
+        "s3://valohai-tero-dev-2/tero-dataset/dir-2/lorem.txt",
+    ]
     inputs = [
         {"name": "dataset", "urls": [datum_uri], "sources": [source]},
         {"name": "input_files", "urls": [s3_url], "sources": [{"uri": s3_url, "urls": [s3_url]}]},
+        {"name": "input_data", "urls": matched, "sources": [{"uri": wildcard, "urls": matched}]},
     ]
     mock_detail(valohai_api, BASELINE, inputs=inputs)
     mock_detail(valohai_api, CANDIDATE)
@@ -405,6 +412,7 @@ async def test_compare_input_sources(server: ASGIServer, valohai_api: respx.Mock
             "sources": [{"uri": datum_uri, "datum_id": "01a25027-f6fb-d094-3ba2-5cc38e1c1963"}],
         },
         {"name": "input_files", "urls": [s3_url], "sources": []},
+        {"name": "input_data", "urls": matched, "sources": [{"uri": wildcard}]},
     ]
 
 

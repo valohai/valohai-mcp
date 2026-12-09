@@ -295,7 +295,8 @@ def describe_what_ran(detail: JSONObject) -> WhatRan:
 def describe_inputs(inputs: list[JSONObject]) -> list[JSONObject]:
     """
     An execution's inputs, with each source's URLs left out: they repeat the input's own.
-    A source with nothing but its URI and URLs, such as a plain URL, repeats them too, so it's left out.
+    A plain URL's source repeats its URL too, so it's left out;
+    other sources keep their URI, such as a wildcard or a parameter template.
     """
     return [
         {
@@ -303,11 +304,17 @@ def describe_inputs(inputs: list[JSONObject]) -> list[JSONObject]:
             "sources": [
                 {k: v for k, v in source.items() if k != "urls"}
                 for source in input_["sources"]
-                if source.keys() - {"uri", "urls"}
+                if not is_plain_url(source)
             ],
         }
         for input_ in inputs
     ]
+
+
+def is_plain_url(source: JSONObject) -> bool:
+    """Whether an input source is nothing but a URL that expanded to itself."""
+    # urls is missing when nothing was expanded, such as a wildcard that matched no files
+    return source.keys() <= {"uri", "urls"} and source.get("urls") == [source["uri"]]
 
 
 def is_number(value: JSONValue) -> bool:
