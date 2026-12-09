@@ -194,7 +194,7 @@ async def test_latest_failure_details(server: ASGIServer, valohai_api: respx.Moc
                 {
                     "name": "cifar10",
                     "urls": ["https://example.com/cifar-10-python.tar.gz"],
-                    "sources": [{"uri": "https://example.com/cifar-10-python.tar.gz"}],
+                    "sources": [],
                 },
             ],
         },
@@ -380,11 +380,19 @@ async def test_compare_runtime_config(server: ASGIServer, valohai_api: respx.Moc
 
 
 async def test_compare_input_sources(server: ASGIServer, valohai_api: respx.MockRouter):
-    """Each input includes its sources, whose IDs tell whether two runs read the same data."""
+    """
+    Each input includes its sources, whose IDs tell whether two runs read the same data;
+    sources of plain URLs are left out, since they only repeat the URL.
+    """
     # from the local API
     datum_uri = "datum://01a25027-f6fb-d094-3ba2-5cc38e1c1963"
     source = {"uri": datum_uri, "datum_id": "01a25027-f6fb-d094-3ba2-5cc38e1c1963", "urls": [datum_uri]}
-    mock_detail(valohai_api, BASELINE, inputs=[{"name": "dataset", "urls": [datum_uri], "sources": [source]}])
+    s3_url = "s3://valohai-data-dev/tero/data/01JGN/01JGNMFW6R00GW0X476W5TVBFE/upload/test_file.Qc.txt"
+    inputs = [
+        {"name": "dataset", "urls": [datum_uri], "sources": [source]},
+        {"name": "input_files", "urls": [s3_url], "sources": [{"uri": s3_url, "urls": [s3_url]}]},
+    ]
+    mock_detail(valohai_api, BASELINE, inputs=inputs)
     mock_detail(valohai_api, CANDIDATE)
 
     async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
@@ -396,6 +404,7 @@ async def test_compare_input_sources(server: ASGIServer, valohai_api: respx.Mock
             "urls": [datum_uri],
             "sources": [{"uri": datum_uri, "datum_id": "01a25027-f6fb-d094-3ba2-5cc38e1c1963"}],
         },
+        {"name": "input_files", "urls": [s3_url], "sources": []},
     ]
 
 

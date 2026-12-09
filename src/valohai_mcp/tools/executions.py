@@ -293,9 +293,19 @@ def describe_what_ran(detail: JSONObject) -> WhatRan:
 
 
 def describe_inputs(inputs: list[JSONObject]) -> list[JSONObject]:
-    """An execution's inputs, with each source's URLs left out: they repeat the input's own."""
+    """
+    An execution's inputs, with each source's URLs left out: they repeat the input's own.
+    A source with nothing but its URI and URLs, such as a plain URL, repeats them too, so it's left out.
+    """
     return [
-        {**input_, "sources": [{k: v for k, v in source.items() if k != "urls"} for source in input_["sources"]]}
+        {
+            **input_,
+            "sources": [
+                {k: v for k, v in source.items() if k != "urls"}
+                for source in input_["sources"]
+                if source.keys() - {"uri", "urls"}
+            ],
+        }
         for input_ in inputs
     ]
 
