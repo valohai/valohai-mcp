@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from importlib.metadata import version
 
 import httpx
 from fastmcp.exceptions import ToolError
@@ -8,6 +9,7 @@ type JSONObject = dict[str, JSONValue]
 type QueryParams = dict[str, str | int | list[str]]  # a list repeats the parameter
 
 REQUEST_TIMEOUT_SECONDS = 30
+USER_AGENT = f"valohai-mcp/{version('valohai-mcp')}"
 
 READ_ONLY_HINT = (
     "The Valohai token is read-only. To make changes, sign in to Valohai again and approve full access (scope "
@@ -30,6 +32,8 @@ class ValohaiAPI:
     token: str
     #: Added to the error when Valohai rejects the token.
     auth_error_hint: str | None = None
+    #: The MCP client's address, sent as `X-Forwarded-For` so Valohai can see who is calling through this server.
+    client_ip: str | None = None
 
     async def get(self, path: str, params: QueryParams | None = None) -> JSONObject:
         return await self.request("GET", path, params=params)
@@ -53,7 +57,7 @@ class ValohaiAPI:
                 f"{self.base_url}/api/v0/{path}",
                 params=params,
                 json=body,
-                headers={"Authorization": f"Token {self.token}"},
+                headers=self._headers(),
             )
         if not resp.is_success and resp.status_code not in also_accept:
             code = error_code(resp)
@@ -61,6 +65,12 @@ class ValohaiAPI:
             raise ValohaiAPIError(method, path, resp.status_code, resp.text, hint)
         # 204 No Content, such as an execution's stats before it has any
         return resp.json() if resp.content else {}
+
+    def _headers(self) -> dict[str, str]:
+        headers = {"Authorization": f"Token {self.token}", "User-Agent": USER_AGENT}
+        if self.client_ip:
+            headers["X-Forwarded-For"] = self.client_ip
+        return headers
 
 
 def error_code(resp: httpx.Response) -> str | None:
