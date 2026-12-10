@@ -1,0 +1,109 @@
+import pytest
+import respx
+from fastmcp.exceptions import ToolError
+from fastmcp.utilities.tests import ASGIServer
+
+from tests.conftest import VALID_TOKEN
+from tests.test_projects import CHURN, page
+
+REMOTE = "git@gitlab.example.com:acme/churn.git"
+HTTPS = "https://gitlab.example.com/acme/churn"
+PROJECT_ID = CHURN["id"]
+SHA = "b" * 40
+SETTINGS = {
+    "name": "churn",
+    "owner": "acme",
+    "git_remote_url": REMOTE,
+    "default_branch": "main",
+    "default_commit": SHA,
+    "default_environment": None,
+    "default_store": None,
+}
+CREATE = {"settings": SETTINGS, "confirmed": True, "dry_run": False}
+LINK = {"url": REMOTE, "ref": "main", "yaml_path": "valohai.yaml"}
+HANDOFF = {
+    "project_id": PROJECT_ID,
+    "display_url": CHURN["urls"]["display"],
+    "repository_settings_url": CHURN["urls"]["display"] + "settings/repository/",
+    "project_link_command": f"vh project link {PROJECT_ID}",
+}
+
+
+@pytest.fixture
+def unlinked(valohai_api: respx.MockRouter) -> respx.MockRouter:
+    valohai_api.get("repositories/", name="repos").respond(json=page([]))
+    valohai_api.post(
+        "projects/",
+        json={"name": "churn", "owner": "acme"},
+        headers={"Authorization": f"Token {VALID_TOKEN}"},
+        name="create",
+    ).respond(201, json={**CHURN, "repository": {"id": 7}})
+    valohai_api.patch("repositories/7/", json=LINK, name="link").respond(json={"id": 7})
+    return valohai_api
+
+
+async def test_creation_requires_confirmation_and_a_complete_remote_miss(
+    token_server: ASGIServer, unlinked: respx.MockRouter
+):
+    async with token_server.client() as client:
+        preview = await client.call_tool("create_project", {"settings": SETTINGS})
+        assert preview.structured_content == {
+            "next": "confirm",
+            "message": "No changes made. Confirm the settings before creating the project.",
+        }
+        with pytest.raises(ToolError, match="ask the user to confirm"):
+            await client.call_tool("create_project", {**CREATE, "confirmed": False})
+        unlinked["repos"].respond(json=page([], more=True))
+        with pytest.raises(ToolError, match="PROJECT_SEARCH_INCOMPLETE"):
+            await client.call_tool("create_project", CREATE)
+        unlinked["repos"].respond(json=page([{"url": HTTPS, "project": CHURN}], more=True))
+        with pytest.raises(ToolError, match="PROJECT_REMOTE_EXISTS"):
+            await client.call_tool("create_project", {**CREATE, "settings": {**SETTINGS, "name": "different"}})
+    assert all(call.request.method == "GET" for call in unlinked.calls)
+
+
+async def test_approved_settings_link_the_remote_and_apply_overrides(server: ASGIServer, unlinked: respx.MockRouter):
+    default_store = "c34f43da-31a6-4385-b589-0e31918b51c4"
+    defaults = unlinked.patch(f"project-settings/{PROJECT_ID}/", json={"default_store": default_store}).respond(json={})
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        created = await client.call_tool(
+            "create_project", {**CREATE, "settings": {**SETTINGS, "default_store": default_store}}
+        )
+    assert created.structured_content == {
+        **HANDOFF,
+        "next": "check_repository",
+        "message": "Repository linked. Fetch it in repository settings before running.",
+    }
+    assert unlinked["create"].called and unlinked["link"].called and defaults.called
+
+
+@pytest.mark.parametrize(
+    ("status", "message"),
+    [(400, "A project with this name already exists."), (403, "Personal projects are forbidden by acme.")],
+)
+async def test_create_preserves_api_rejection(
+    token_server: ASGIServer, unlinked: respx.MockRouter, status: int, message: str
+):
+    unlinked["create"].respond(status, json={"message": message})
+    async with token_server.client() as client:
+        with pytest.raises(ToolError) as exc:
+            await client.call_tool("create_project", CREATE)
+    assert message in str(exc.value)
+    assert not unlinked["link"].called
+
+
+async def test_invalid_remote_keeps_created_project(token_server: ASGIServer, unlinked: respx.MockRouter):
+    remote = "gitlab.example.com:acme/churn.git"
+    unlinked["create"].respond(201, json={**CHURN, "repository": None})
+    unlinked.post("repositories/", json={"project": PROJECT_ID, **LINK, "url": remote}).respond(
+        400, json={"url": ["SSH remote requires a username."]}
+    )
+    async with token_server.client() as client:
+        result = await client.call_tool(
+            "create_project", {**CREATE, "settings": {**SETTINGS, "git_remote_url": remote}}
+        )
+    assert result.structured_content == {
+        **HANDOFF,
+        "next": "check_repository",
+        "message": 'Check repository settings on the created project; do not recreate it. Valohai API request POST repositories/ failed with HTTP 400: {"url":["SSH remote requires a username."]}',
+    }
