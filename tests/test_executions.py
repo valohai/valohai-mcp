@@ -296,6 +296,19 @@ async def test_compare_executions(server: ASGIServer, valohai_api: respx.MockRou
     assert candidate["what_ran"]["parameters"] == {"learning_rate": 0.001}
 
 
+async def test_compare_different_steps_and_failed_run(server: ASGIServer, valohai_api: respx.MockRouter):
+    """Runs of different steps, or a failed run, are compared too, and each side says its step and status."""
+    mock_detail(valohai_api, BASELINE, step="train", status="complete")
+    mock_detail(valohai_api, CANDIDATE, step="train-large", status="error")
+
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        result = await client.call_tool("compare_executions", {"baseline": BASELINE_ID, "candidate": CANDIDATE_ID})
+
+    baseline, candidate = result.structured_content["baseline"], result.structured_content["candidate"]
+    assert (baseline["execution"]["step"], baseline["execution"]["status"]) == ("train", "complete")
+    assert (candidate["execution"]["step"], candidate["execution"]["status"]) == ("train-large", "error")
+
+
 async def test_compare_price(server: ASGIServer, valohai_api: respx.MockRouter):
     """Each side includes what the execution cost."""
     mock_detail(valohai_api, BASELINE, price=0.42)
