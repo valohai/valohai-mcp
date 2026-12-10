@@ -15,17 +15,22 @@ from valohai_mcp.settings import Settings
 from valohai_mcp.tools.context import bounded, is_uuid
 from valohai_mcp.tools.project_settings import CreationSettings, require_creation_remote
 from valohai_mcp.tools.projects import match_by_remote, normalize_git_url
+from valohai_mcp.tools.runs import FETCH_WAIT_SECONDS
 
 MAX_DIAGNOSTIC_LENGTH = 1000
 
 
 class ProjectSetup(TypedDict):
-    next: Literal["confirm", "check_repository", "check_settings"]
+    next: Literal[
+        "confirm", "check_repository", "check_settings", "verify_revision", "check_configuration", "list_steps"
+    ]
     message: str
     project_id: NotRequired[str]
     display_url: NotRequired[str]
     repository_settings_url: NotRequired[str]
     project_link_command: NotRequired[str]
+    fetch_status: NotRequired[Literal["not_started", "pending", "failed", "unknown", "complete"]]
+    commit: NotRequired[str]
 
 
 async def ensure_remote_absent(api: ValohaiAPI, remote: str) -> None:
@@ -38,14 +43,80 @@ async def ensure_remote_absent(api: ValohaiAPI, remote: str) -> None:
         raise ToolError("PROJECT_SEARCH_INCOMPLETE: not all repositories were searched; do not create a project.")
 
 
-async def link_repository(api: ValohaiAPI, project: JSONObject, settings: CreationSettings) -> None:
+async def fetch_repository(api: ValohaiAPI, repository: int, result: ProjectSetup) -> None:
+    result["fetch_status"] = "unknown"
+    try:
+        fetch = await api.request(
+            "POST",
+            f"projects/{result['project_id']}/fetch/",
+            body={"repository": repository, "wait": FETCH_WAIT_SECONDS},
+            also_accept=(409,),
+        )
+    except ValohaiAPIError as e:
+        if 400 <= e.status_code < 500:
+            result["fetch_status"] = "failed"
+        raise
+    # A 409 points to a fetch already started by linking; a 202 names the fetch still in progress.
+    if "fetch_id" in fetch or ("id" in fetch and "commits" not in fetch):
+        fetch_id = UUID(str(fetch.get("fetch_id") or fetch["id"]))
+        fetch = await api.get(f"repository-fetches/{fetch_id}/")
+        if fetch["status"] not in {"complete", "error", "canceled"}:
+            result.update(fetch_status="pending", message="Fetch is pending. Check repository settings before running.")
+            return
+    if fetch.get("errors") or fetch.get("status") in {"error", "canceled"}:
+        reason = fetch["errors"][0] if fetch.get("errors") else fetch["status"]
+        result.update(
+            fetch_status="failed",
+            message=f"Check repository settings. Fetch failed: {bounded(str(reason), MAX_DIAGNOSTIC_LENGTH)}",
+        )
+        return
+    if "commits" not in fetch and fetch.get("status") != "complete":
+        result["message"] = "Fetch outcome unknown. Check repository settings before running."
+        return
+    result.update(
+        fetch_status="complete",
+        next="verify_revision",
+        message="Verify the pushed default branch and its HEAD before running.",
+    )
+
+
+async def check_revision(api: ValohaiAPI, repository: int, settings: CreationSettings, result: ProjectSetup) -> None:
+    project = result["project_id"]
+    branch, commit = settings.get("default_branch"), settings.get("default_commit")
+    if not branch:
+        return
+    if not commit:
+        # Don't mistake a historical commit on the branch for its current HEAD.
+        commits = await api.get(
+            "commits/",
+            {"project": project, "repository": repository, "commit_ref": branch, "adhoc": "false", "limit": 2},
+        )
+        if len(commits["results"]) != 1:
+            return
+        commit = commits["results"][0]["identifier"]
+    detail = await api.get(f"commits/{commit}/", {"project": project, "include": "config"})
+    if detail["repository"] != repository or branch not in detail["ref_names"]:
+        return
+    result["commit"] = commit
+    if not detail["has_config"] or not any(item.get("step", {}).get("name") for item in detail["config"]):
+        reason = "No usable valohai.yaml" if not detail["has_config"] else "No steps defined in valohai.yaml"
+        result.update(
+            next="check_configuration",
+            message=f"{reason} on {branch}. Push a configuration and fetch again.",
+        )
+    else:
+        result.update(next="list_steps", message=f"Repository fetched; list steps at the returned commit on {branch}.")
+
+
+async def link_repository(api: ValohaiAPI, project: JSONObject, settings: CreationSettings) -> int:
     body: JSONObject = {"url": settings["git_remote_url"], "yaml_path": "valohai.yaml"}
     if branch := settings.get("default_branch"):
         body["ref"] = branch
     if (primary := project["repository"]) is None:  # No primary repository yet.
-        await api.post("repositories/", {"project": project["id"], **body})
+        repository = await api.post("repositories/", {"project": project["id"], **body})
     else:
-        await api.request("PATCH", f"repositories/{primary['id']}/", body=body)
+        repository = await api.request("PATCH", f"repositories/{primary['id']}/", body=body)
+    return repository["id"]
 
 
 def add_project_links(api: ValohaiAPI, project: JSONObject, result: ProjectSetup) -> None:
@@ -74,27 +145,33 @@ async def create_linked_project(api: ValohaiAPI, settings: CreationSettings) -> 
     result = ProjectSetup(
         project_id=project_id,
         project_link_command=f"vh project link {project_id}",
+        fetch_status="not_started",
         next="check_repository",
         message="",
     )
     try:
         add_project_links(api, project, result)
-        await link_repository(api, project, settings)
+        repository = await link_repository(api, project, settings)
+        await fetch_repository(api, repository, result)
+        if result["fetch_status"] == "complete":
+            await check_revision(api, repository, settings, result)
     except (ToolError, httpx.RequestError, KeyError, TypeError, ValueError) as e:
-        result["message"] = (
-            f"Check repository settings on the created project; do not recreate it. {bounded(str(e), MAX_DIAGNOSTIC_LENGTH)}"
+        action = (
+            "Verify the pushed branch and commit."
+            if result["fetch_status"] == "complete"
+            else "Check repository settings on the created project; do not recreate it."
         )
-        return result
-    result["message"] = "Repository linked. Fetch it in repository settings before running."
+        result["message"] = f"{action} {bounded(str(e), MAX_DIAGNOSTIC_LENGTH)}"
     overrides = {k: settings[k] for k in ("default_environment", "default_store") if settings[k] is not None}
-    if overrides:
+    if overrides and result["fetch_status"] != "not_started":
         try:
             await api.request("PATCH", f"project-settings/{project_id}/", body=overrides)
         except (ValohaiAPIError, httpx.RequestError, ValueError) as e:
             result["message"] += (
                 f" Check approved defaults in project settings: {bounded(str(e), MAX_DIAGNOSTIC_LENGTH)}"
             )
-            result["next"] = "check_settings"
+            if result["next"] == "list_steps":
+                result["next"] = "check_settings"
     return result
 
 
@@ -104,7 +181,7 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
 
     @mcp.tool
     async def create_project(settings: CreationSettings, dry_run: bool = True, confirmed: bool = False) -> ProjectSetup:
-        """Create a project and link its pushed remote. Requires write access for the selected owner.
+        """Create a project and fetch its pushed remote. Requires write access for the selected owner.
         Show the proposed settings and reasons and ask for approval first. Stop if there is no pushed remote.
         A dry run only checks the settings and for an existing project. To write, pass the approved settings,
         confirmed=true and dry_run=false. On partial setup, use the returned project ID; never retry creation.
