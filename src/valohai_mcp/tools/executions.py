@@ -40,6 +40,11 @@ class ExecutionSummary(TypedDict):
     web_url: str
 
 
+class ExecutionPage(TypedDict):
+    executions: list[ExecutionSummary]
+    next_offset: int | None
+
+
 class ExecutionFilters(TypedDict, total=False):
     """Query parameters of the executions endpoint that narrow the list; None means unset."""
 
@@ -48,6 +53,7 @@ class ExecutionFilters(TypedDict, total=False):
     status: ExecutionStatus | None
     step: str | None
     ctime_before: str | None
+    using_datum: str | None
 
 
 class WhatRan(TypedDict):
@@ -134,13 +140,7 @@ async def fetch_current_user_id(api: ValohaiAPI) -> int:
     return me["id"]
 
 
-async def fetch_executions(
-    api: ValohaiAPI,
-    *,
-    filters: ExecutionFilters,
-    limit: int,
-    offset: int = 0,
-) -> list[ExecutionSummary]:
+def execution_query_params(filters: ExecutionFilters, limit: int, offset: int) -> QueryParams:
     params: QueryParams = {
         "ordering": "-ctime",
         "limit": min(max(limit, 1), MAX_LISTED_EXECUTIONS),
@@ -158,8 +158,29 @@ async def fetch_executions(
         params["step"] = step
     if (ctime_before := filters.get("ctime_before")) is not None:
         params["ctime_before"] = ctime_before
-    body = await api.get("executions/", params)
+    if (using_datum := filters.get("using_datum")) is not None:
+        params["using_datum"] = using_datum
+    return params
+
+
+async def fetch_executions(
+    api: ValohaiAPI,
+    *,
+    filters: ExecutionFilters,
+    limit: int,
+    offset: int = 0,
+) -> list[ExecutionSummary]:
+    body = await api.get("executions/", execution_query_params(filters, limit, offset))
     return [summarize_execution(e) for e in body["results"]]
+
+
+def datum_id_from_reference(reference: str) -> str:
+    try:
+        return str(UUID(reference.strip().removeprefix("datum://")))
+    except ValueError:
+        raise ToolError(
+            f"{reference!r} doesn't refer to a datum. Give the datum's ID (UUID) or a datum://<UUID> reference."
+        ) from None
 
 
 def execution_id_from_reference(reference: str) -> str:
@@ -411,6 +432,38 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
             filters={"creator": creator, "project": project_id, "status": status, "step": step},
             limit=limit,
         )
+
+    @mcp.tool
+    async def find_executions_by_input(
+        datum: str,
+        project_id: UUID,
+        limit: int = 10,
+        offset: int = 0,
+    ) -> ExecutionPage:
+        """
+        Find executions in project_id that specified the datum URI directly as an input, newest first.
+        Results cover all creators and statuses, including failed runs, but exclude runs that used the datum
+        only through a dataset, model version, wildcard, storage URL or metadata query.
+
+        Pass next_offset as offset until next_offset is null. Deduplicate by execution ID across pages.
+        Pages aren't a snapshot: changes to the matching runs can shift later pages.
+
+        Args:
+            datum: The input datum's ID (UUID) or datum://<UUID>; datum aliases aren't supported.
+            project_id: Search only this project, given by its ID (UUID).
+            limit: How many API rows to ask for, at most 50. The page may contain fewer unique executions.
+            offset: Where to start: 0 for the first page, then the previous page's next_offset.
+        """
+        api = get_request_api(settings)
+        filters: ExecutionFilters = {"project": str(project_id), "using_datum": datum_id_from_reference(datum)}
+        body = await api.get("executions/", execution_query_params(filters, limit, offset))
+        rows = body["results"]
+        unique_rows = {row["id"]: row for row in rows}
+        return {
+            "executions": [summarize_execution(row) for row in unique_rows.values()],
+            # The API paginates raw rows, so advance by their count.
+            "next_offset": offset + len(rows) if body["next"] is not None else None,
+        }
 
     @mcp.tool
     async def get_execution_failure_details(
