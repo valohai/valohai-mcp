@@ -6,7 +6,7 @@ from uuid import UUID
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 
-from valohai_mcp.api import JSONObject, JSONValue, QueryParams, ValohaiAPI
+from valohai_mcp.api import JSONObject, JSONValue, QueryParams, ValohaiAPI, ValohaiAPIError
 from valohai_mcp.auth import get_request_api
 from valohai_mcp.settings import Settings
 
@@ -62,7 +62,7 @@ class WhatRan(TypedDict):
     runtime_config: JSONValue  # resources and options the run asked for, such as Kubernetes devices or Slurm gpus
     command: str
     parameters: JSONValue
-    inputs: JSONValue
+    inputs: list[JSONObject]
 
 
 class LogTail(TypedDict):
@@ -249,6 +249,25 @@ async def fetch_previous_execution_id(api: ValohaiAPI, other: JSONObject, *, cre
     )
 
 
+async def fetch_compared_execution(
+    api: ValohaiAPI, execution_id: str, *, side: str, reference: str
+) -> tuple[JSONObject, JSONObject]:
+    """The detail and metadata stream of one side (`side`, given as `reference`) of a comparison."""
+    try:
+        detail, stream = await asyncio.gather(
+            api.get(f"executions/{execution_id}/", {"include": "input_sources"}),
+            api.get(f"executions/{execution_id}/metadata/"),
+        )
+    except ValohaiAPIError as error:
+        if error.status_code != 404:
+            raise
+        raise ToolError(
+            f"Execution \"{reference}\" ({side}) wasn't found, or you don't have access to it. "
+            "Check the ID, URL or counter, and project_id for a counter."
+        ) from error
+    return detail, stream
+
+
 def describe_what_ran(detail: JSONObject) -> WhatRan:
     """
     What an execution ran, from its detail:
@@ -269,8 +288,33 @@ def describe_what_ran(detail: JSONObject) -> WhatRan:
         "runtime_config": detail["runtime_config"],
         "command": interpolated_command if interpolated_command is not None else detail["command"],
         "parameters": detail["parameters"],
-        "inputs": detail["inputs"],
+        "inputs": describe_inputs(detail["inputs"]),
     }
+
+
+def describe_inputs(inputs: list[JSONObject]) -> list[JSONObject]:
+    """
+    An execution's inputs, with each source's URLs left out: they repeat the input's own.
+    A plain URL's source repeats its URL too, so it's left out;
+    other sources keep their URI, such as a wildcard or a parameter template.
+    """
+    return [
+        {
+            **input_,
+            "sources": [
+                {k: v for k, v in source.items() if k != "urls"}
+                for source in input_["sources"]
+                if not is_plain_url(source)
+            ],
+        }
+        for input_ in inputs
+    ]
+
+
+def is_plain_url(source: JSONObject) -> bool:
+    """Whether an input source is nothing but a URL that expanded to itself."""
+    # urls is missing when nothing was expanded, such as a wildcard that matched no files
+    return source.keys() <= {"uri", "urls"} and source.get("urls") == [source["uri"]]
 
 
 def is_number(value: JSONValue) -> bool:
@@ -317,7 +361,7 @@ def summarize_metrics(
 
 async def fetch_failure_details(api: ValohaiAPI, execution_id: str) -> FailureDetails:
     detail, status_events, alerts, events = await asyncio.gather(
-        api.get(f"executions/{execution_id}/"),
+        api.get(f"executions/{execution_id}/", {"include": "input_sources"}),
         api.get(f"executions/{execution_id}/status-events/", {"limit": STATUS_LOG_LINES}),
         api.get(f"executions/{execution_id}/alerts/"),
         api.get(f"executions/{execution_id}/events/", {"limit": LOG_TAIL_LINES}),
@@ -375,7 +419,7 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
     ) -> FailureDetails:
         """
         Collect what is needed to explain why an execution failed:
-        what was run (step, command, image, environment, runtime config, parameters, inputs),
+        what was run (step, command, image, environment, runtime config, parameters, inputs with their sources),
         the platform status log (setup, container exit code),
         alerts, and the end of the stdout/stderr log.
 
@@ -404,10 +448,14 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         """
         Compare two executions side by side:
         for each, which execution it is (step, status, duration),
-        what it ran (commit, image, environment, runtime config, command, parameters and inputs)
+        what it ran (commit, image, environment, runtime config, command, parameters and inputs with their sources)
         its price in USD (an estimate while it runs),
         and its numeric metrics: each one's final value, min and max (metrics_left_out counts other metadata keys).
         Metrics are capped per execution; metrics_omitted counts the numeric metrics past the cap.
+        An input's sources name the datum, dataset version or model version it came from,
+        or the wildcard or parameter template its URLs were expanded from.
+        The same ID means the same data, but two versions can hold the same files:
+        compare the input's urls before saying its files changed.
         Without arguments, compares the current user's latest execution with the previous one.
 
         Args:
@@ -427,25 +475,21 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         if baseline == "previous":
             # the baseline depends on the candidate, so they're fetched one after the other
             candidate_id = await fetch_execution_id(api, candidate, project_id, creator=creator)
-            candidate_detail, candidate_stream = await asyncio.gather(
-                api.get(f"executions/{candidate_id}/"),
-                api.get(f"executions/{candidate_id}/metadata/"),
+            candidate_detail, candidate_stream = await fetch_compared_execution(
+                api, candidate_id, side="candidate", reference=candidate
             )
             baseline_id = await fetch_previous_execution_id(api, candidate_detail, creator=creator)
-            baseline_detail, baseline_stream = await asyncio.gather(
-                api.get(f"executions/{baseline_id}/"),
-                api.get(f"executions/{baseline_id}/metadata/"),
+            baseline_detail, baseline_stream = await fetch_compared_execution(
+                api, baseline_id, side="baseline", reference=baseline
             )
         else:
             baseline_id, candidate_id = await asyncio.gather(
                 fetch_execution_id(api, baseline, project_id, creator=creator),
                 fetch_execution_id(api, candidate, project_id, creator=creator),
             )
-            baseline_detail, candidate_detail, baseline_stream, candidate_stream = await asyncio.gather(
-                api.get(f"executions/{baseline_id}/"),
-                api.get(f"executions/{candidate_id}/"),
-                api.get(f"executions/{baseline_id}/metadata/"),
-                api.get(f"executions/{candidate_id}/metadata/"),
+            (baseline_detail, baseline_stream), (candidate_detail, candidate_stream) = await asyncio.gather(
+                fetch_compared_execution(api, baseline_id, side="baseline", reference=baseline),
+                fetch_compared_execution(api, candidate_id, side="candidate", reference=candidate),
             )
         baseline_metrics, baseline_metrics_left_out, baseline_metrics_omitted = summarize_metrics(
             baseline_detail, baseline_stream, metric_keys

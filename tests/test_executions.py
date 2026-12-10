@@ -41,11 +41,25 @@ EXECUTION_DETAIL = {
     "command": "python train.py {parameters}",
     "interpolated_command": "python train.py --device=cuda",
     "parameters": {"device": "cuda"},
-    "inputs": [{"name": "cifar10", "urls": ["https://example.com/cifar-10-python.tar.gz"]}],
+    "inputs": [
+        {
+            "name": "cifar10",
+            "urls": ["https://example.com/cifar-10-python.tar.gz"],
+            # a plain URL input's source has no ID
+            "sources": [
+                {
+                    "uri": "https://example.com/cifar-10-python.tar.gz",
+                    "urls": ["https://example.com/cifar-10-python.tar.gz"],
+                },
+            ],
+        },
+    ],
     "price": 0.0,
     "runtime_config": {"autorestart": False, "ignore_purged_datums": False},
     "cumulative_metadata": None,
 }
+# the API gives input sources only when asked for, so detail mocks answer only requests that ask
+DETAIL_PARAMS = {"include": "input_sources"}
 
 
 @pytest.mark.parametrize(
@@ -111,7 +125,7 @@ async def test_list_executions_by_step(server: ASGIServer, valohai_api: respx.Mo
 
 async def test_latest_failure_details(server: ASGIServer, valohai_api: respx.MockRouter):
     list_route = valohai_api.get("executions/").respond(json={"next": None, "previous": None, "results": [EXECUTION]})
-    valohai_api.get(f"executions/{EXECUTION_ID}/").respond(json=EXECUTION_DETAIL)
+    valohai_api.get(f"executions/{EXECUTION_ID}/", params=DETAIL_PARAMS).respond(json=EXECUTION_DETAIL)
     valohai_api.get(f"executions/{EXECUTION_ID}/status-events/").respond(
         json={
             "total": 1,
@@ -178,7 +192,13 @@ async def test_latest_failure_details(server: ASGIServer, valohai_api: respx.Moc
             "runtime_config": {"autorestart": False, "ignore_purged_datums": False},
             "command": "python train.py --device=cuda",
             "parameters": {"device": "cuda"},
-            "inputs": [{"name": "cifar10", "urls": ["https://example.com/cifar-10-python.tar.gz"]}],
+            "inputs": [
+                {
+                    "name": "cifar10",
+                    "urls": ["https://example.com/cifar-10-python.tar.gz"],
+                    "sources": [],
+                },
+            ],
         },
         "alerts": [],
         "status_log": ["2026-11-10T08:18:26.032000 [status] container finished with return code 1"],
@@ -198,7 +218,7 @@ async def test_latest_failure_details(server: ASGIServer, valohai_api: respx.Moc
 )
 async def test_failure_details_by_url(server: ASGIServer, valohai_api: respx.MockRouter, url: str):
     """The execution can be given as its URL."""
-    valohai_api.get(f"executions/{EXECUTION_ID}/").respond(json=EXECUTION_DETAIL)
+    valohai_api.get(f"executions/{EXECUTION_ID}/", params=DETAIL_PARAMS).respond(json=EXECUTION_DETAIL)
     valohai_api.get(f"executions/{EXECUTION_ID}/status-events/").respond(json={"total": 0, "status_events": []})
     valohai_api.get(f"executions/{EXECUTION_ID}/alerts/").respond(json=[])
     valohai_api.get(f"executions/{EXECUTION_ID}/events/").respond(
@@ -216,7 +236,7 @@ async def test_failure_details_by_counter(server: ASGIServer, valohai_api: respx
     """The execution can be given as its counter in a project."""
     # the API takes <project ID>:<counter> wherever it takes an execution's ID
     execution = f"{EXECUTION['project']}:4"
-    valohai_api.get(f"executions/{execution}/").respond(json=EXECUTION_DETAIL)
+    valohai_api.get(f"executions/{execution}/", params=DETAIL_PARAMS).respond(json=EXECUTION_DETAIL)
     valohai_api.get(f"executions/{execution}/status-events/").respond(json={"total": 0, "status_events": []})
     valohai_api.get(f"executions/{execution}/alerts/").respond(json=[])
     valohai_api.get(f"executions/{execution}/events/").respond(
@@ -272,7 +292,7 @@ def mock_detail(
     and its metadata stream (empty by default).
     """
     detail = {**EXECUTION_DETAIL, "id": execution["id"], "counter": execution["counter"], **fields}
-    valohai_api.get(f"executions/{path_id or execution['id']}/").respond(json=detail)
+    valohai_api.get(f"executions/{path_id or execution['id']}/", params=DETAIL_PARAMS).respond(json=detail)
     valohai_api.get(f"executions/{path_id or execution['id']}/metadata/").respond(json=metadata or [])
 
 
@@ -372,6 +392,43 @@ async def test_compare_runtime_config(server: ASGIServer, valohai_api: respx.Moc
         result = await client.call_tool("compare_executions", {"baseline": BASELINE_ID, "candidate": CANDIDATE_ID})
 
     assert result.structured_content["baseline"]["what_ran"]["runtime_config"] == runtime_config
+
+
+async def test_compare_input_sources(server: ASGIServer, valohai_api: respx.MockRouter):
+    """
+    Each input includes its sources, whose IDs show where its data came from,
+    and whose URIs keep the original wildcard or template;
+    sources of plain URLs are left out, since they only repeat the URL.
+    """
+    # from the local API
+    datum_uri = "datum://01a25027-f6fb-d094-3ba2-5cc38e1c1963"
+    source = {"uri": datum_uri, "datum_id": "01a25027-f6fb-d094-3ba2-5cc38e1c1963", "urls": [datum_uri]}
+    s3_url = "s3://valohai-data-dev/tero/data/01JGN/01JGNMFW6R00GW0X476W5TVBFE/upload/test_file.Qc.txt"
+    wildcard = "s3://valohai-tero-dev-2/tero-dataset/*"
+    matched = [
+        "s3://valohai-tero-dev-2/tero-dataset/dir-1/lorem.txt",
+        "s3://valohai-tero-dev-2/tero-dataset/dir-2/lorem.txt",
+    ]
+    inputs = [
+        {"name": "dataset", "urls": [datum_uri], "sources": [source]},
+        {"name": "input_files", "urls": [s3_url], "sources": [{"uri": s3_url, "urls": [s3_url]}]},
+        {"name": "input_data", "urls": matched, "sources": [{"uri": wildcard, "urls": matched}]},
+    ]
+    mock_detail(valohai_api, BASELINE, inputs=inputs)
+    mock_detail(valohai_api, CANDIDATE)
+
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        result = await client.call_tool("compare_executions", {"baseline": BASELINE_ID, "candidate": CANDIDATE_ID})
+
+    assert result.structured_content["baseline"]["what_ran"]["inputs"] == [
+        {
+            "name": "dataset",
+            "urls": [datum_uri],
+            "sources": [{"uri": datum_uri, "datum_id": "01a25027-f6fb-d094-3ba2-5cc38e1c1963"}],
+        },
+        {"name": "input_files", "urls": [s3_url], "sources": []},
+        {"name": "input_data", "urls": matched, "sources": [{"uri": wildcard}]},
+    ]
 
 
 async def test_compare_final_metrics(server: ASGIServer, valohai_api: respx.MockRouter):
@@ -643,3 +700,23 @@ async def test_compare_without_latest(server: ASGIServer, valohai_api: respx.Moc
             await client.call_tool("compare_executions", {"baseline": BASELINE_ID})
 
     assert "latest" in str(error.value), "the message names the reference"
+
+
+async def test_compare_execution_not_found(server: ASGIServer, valohai_api: respx.MockRouter):
+    """A missing or inaccessible execution is named by its side and reference; the API answers 404 for both."""
+    mock_detail(valohai_api, BASELINE)
+    path_id = f"{EXECUTION['project']}:57"
+    # from the local API
+    not_found = {"message": "Not found.", "code": "not_found"}
+    valohai_api.get(f"executions/{path_id}/").respond(404, json=not_found)
+    valohai_api.get(f"executions/{path_id}/metadata/").respond(404, json=not_found)
+    arguments = {"baseline": BASELINE_ID, "candidate": "#57", "project_id": EXECUTION["project"]}
+
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        with pytest.raises(ToolError) as error:
+            await client.call_tool("compare_executions", arguments)
+
+    message = str(error.value)
+    assert "#57" in message, "the message names the reference"
+    assert "candidate" in message, "the message names the side"
+    assert "access" in message, "the message says the execution may exist but be inaccessible"
