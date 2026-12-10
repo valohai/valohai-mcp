@@ -21,16 +21,14 @@ MAX_DIAGNOSTIC_LENGTH = 1000
 
 
 class ProjectSetup(TypedDict):
-    next: Literal[
-        "confirm", "check_repository", "check_settings", "verify_revision", "check_configuration", "list_steps"
-    ]
+    next: Literal["confirm", "check_repository", "check_settings", "verify_revision", "list_steps"]
     message: str
     project_id: NotRequired[str]
     display_url: NotRequired[str]
     repository_settings_url: NotRequired[str]
     project_link_command: NotRequired[str]
     fetch_status: NotRequired[Literal["not_started", "pending", "failed", "unknown", "complete"]]
-    commit: NotRequired[str]
+    default_commit: NotRequired[str]
 
 
 async def ensure_remote_absent(api: ValohaiAPI, remote: str) -> None:
@@ -97,15 +95,18 @@ async def check_revision(api: ValohaiAPI, repository: int, settings: CreationSet
     detail = await api.get(f"commits/{commit}/", {"project": project, "include": "config"})
     if detail["repository"] != repository or branch not in detail["ref_names"]:
         return
-    result["commit"] = commit
-    if not detail["has_config"] or not any(item.get("step", {}).get("name") for item in detail["config"]):
-        reason = "No usable valohai.yaml" if not detail["has_config"] else "No steps defined in valohai.yaml"
-        result.update(
-            next="check_configuration",
-            message=f"{reason} on {branch}. Push a configuration and fetch again.",
-        )
+    if not detail["has_config"]:
+        finding = "No usable valohai.yaml"
+    elif any(item.get("step", {}).get("name") for item in detail["config"]):
+        finding = "Found runnable steps"
     else:
-        result.update(next="list_steps", message=f"Repository fetched; list steps at the returned commit on {branch}.")
+        finding = "No steps defined in valohai.yaml"
+    result.update(
+        default_commit=commit,
+        next="list_steps",
+        message=f"{finding} on the default branch ({branch}). To continue a run, "
+        "list steps using this project ID and the originally requested branch or commit.",
+    )
 
 
 async def link_repository(api: ValohaiAPI, project: JSONObject, settings: CreationSettings) -> int:
@@ -157,7 +158,7 @@ async def create_linked_project(api: ValohaiAPI, settings: CreationSettings) -> 
             await check_revision(api, repository, settings, result)
     except (ToolError, httpx.RequestError, KeyError, TypeError, ValueError) as e:
         action = (
-            "Verify the pushed branch and commit."
+            "Verify the default branch and its pushed HEAD."
             if result["fetch_status"] == "complete"
             else "Check repository settings on the created project; do not recreate it."
         )

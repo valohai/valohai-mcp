@@ -7,7 +7,7 @@ from fastmcp.exceptions import ToolError
 from fastmcp.utilities.tests import ASGIServer
 
 from tests.conftest import VALID_TOKEN
-from tests.test_projects import CHURN, page
+from tests.test_projects import CHURN, COMMIT, page
 
 REMOTE = "git@gitlab.example.com:acme/churn.git"
 HTTPS = "https://gitlab.example.com/acme/churn"
@@ -87,12 +87,23 @@ async def test_create_and_rediscover_by_remote(server: ASGIServer, unlinked: res
         assert created.structured_content == {
             **HANDOFF,
             "fetch_status": "complete",
-            "next": "list_steps" if has_config else "check_configuration",
-            "commit": SHA,
-            "message": "Repository fetched; list steps at the returned commit on main."
-            if has_config
-            else "No usable valohai.yaml on main. Push a configuration and fetch again.",
+            "next": "list_steps",
+            "default_commit": SHA,
+            "message": ("Found runnable steps" if has_config else "No usable valohai.yaml")
+            + " on the default branch (main). To continue a run, list steps using this project ID and the originally requested branch or commit.",
         }
+        # The original run targets a different pushed branch, even when main has no steps.
+        experiment = {**COMMIT, "ref": "experiment"}
+        unlinked.get(f"projects/{PROJECT_ID}/").respond(json=CHURN)
+        unlinked.get("commits/", params__contains={"project": PROJECT_ID, "commit_ref": "experiment"}).respond(
+            json=page([experiment])
+        )
+        unlinked.get(f"commits/{experiment['identifier']}/").respond(json=experiment)
+        steps = await client.call_tool(
+            created.structured_content["next"],
+            {"project": created.structured_content["project_id"], "branch": "experiment"},
+        )
+        assert steps.structured_content["commit"]["identifier"] == experiment["identifier"] != SHA
         assert unlinked["create"].called and unlinked["link"].called and defaults.called
         unlinked["repos"].respond(json=page([{"project": CHURN, "url": REMOTE}]))
         found = await client.call_tool("find_project", {"git_remote_url": HTTPS})
@@ -157,7 +168,7 @@ async def test_fetch_or_revision_error_keeps_diagnostic(
         "next": "check_repository" if fetch_failed else "verify_revision",
         "message": "Check repository settings. Fetch failed: Permission denied (publickey)."
         if fetch_failed
-        else f'Verify the pushed branch and commit. Valohai API request GET commits/{SHA}/ failed with HTTP 404: {{"detail":"Commit not found."}}',
+        else f'Verify the default branch and its pushed HEAD. Valohai API request GET commits/{SHA}/ failed with HTTP 404: {{"detail":"Commit not found."}}',
     }
 
 

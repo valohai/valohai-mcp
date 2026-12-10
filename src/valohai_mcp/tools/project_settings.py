@@ -236,7 +236,7 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
             git_remote_url: The repository's pushed, credential-free remote URL.
             name: The project name; defaults to the repository name.
             default_branch: The remote's default branch, if the caller knows it.
-            default_commit: The pushed HEAD's full commit SHA, if the caller knows it.
+            default_commit: The full SHA at the tip of the remote's default branch, if known.
         """
         return await build_project_proposal(
             get_request_api(settings),
