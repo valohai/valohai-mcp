@@ -163,7 +163,11 @@ async def create_linked_project(api: ValohaiAPI, settings: CreationSettings) -> 
         )
         result["message"] = f"{action} {bounded(str(e), MAX_DIAGNOSTIC_LENGTH)}"
     overrides = {k: settings[k] for k in ("default_environment", "default_store") if settings[k] is not None}
-    if overrides and result["fetch_status"] != "not_started":
+    if overrides and result["fetch_status"] == "not_started":
+        result["message"] += (
+            f" Approved settings not applied: {', '.join(overrides)}. Apply them in project settings before running."
+        )
+    elif overrides:
         try:
             await api.request("PATCH", f"project-settings/{project_id}/", body=overrides)
         except (ValohaiAPIError, httpx.RequestError, ValueError) as e:
