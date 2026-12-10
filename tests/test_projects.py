@@ -83,11 +83,12 @@ async def test_find_project_by_remote_and_name(server: ASGIServer, valohai_api: 
     assert [m["name"] for m in result.structured_content["matches"]] == ["alice/churn"]
 
 
-async def test_project_not_found(server: ASGIServer, valohai_api: respx.MockRouter):
-    valohai_api.get("repositories/").respond(json=page(REPOSITORIES, more=True))
+@pytest.mark.parametrize(("more", "advice"), [(False, "call suggest_project_settings"), (True, "Do not create one")])
+async def test_project_not_found(server: ASGIServer, valohai_api: respx.MockRouter, more: bool, advice: str):
+    valohai_api.get("repositories/").respond(json=page(REPOSITORIES, more=more))
 
     async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
-        with pytest.raises(ToolError, match=r"^PROJECT_NOT_FOUND: .* 'git@github.com:acme/new.git' among the"):
+        with pytest.raises(ToolError, match=rf"^PROJECT_NOT_FOUND: .* 'git@github.com:acme/new.git'.*{advice}"):
             await client.call_tool("find_project", {"git_remote_url": "git@github.com:acme/new.git"})
 
 

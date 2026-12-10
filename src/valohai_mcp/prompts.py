@@ -20,7 +20,10 @@ def register(mcp: FastMCP) -> None:
         return (
             f"Run {what}{values} of this repository on Valohai. Read the repository's remote with `git remote get-url "
             "origin` and its branch with `git branch --show-current`, and find the Valohai project with find_project; "
-            "if the remote has credentials in it (https://user:token@…), remove them first. Check for unpushed "
+            "if the remote has credentials in it (https://user:token@…), remove them first. "
+            "If the remote is unlinked, show the suggested project settings and their reasons. Create a project "
+            "only after I approve, then continue with its returned ID when ready. "
+            "Check for unpushed "
             "changes: Valohai runs only pushed commits. Call start_execution with dry_run=true and show me the "
             "project, commit, step, environment and parameters; start it only after I confirm, with the commit hash "
             "and environment from the dry run. Then follow it with get_execution_status every minute or so, telling "
