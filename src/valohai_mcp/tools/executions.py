@@ -54,6 +54,7 @@ class ExecutionFilters(TypedDict, total=False):
     step: str | None
     ctime_before: str | None
     using_datum: str | None
+    tags: list[str] | None
 
 
 class WhatRan(TypedDict):
@@ -160,6 +161,8 @@ def execution_query_params(filters: ExecutionFilters, limit: int, offset: int) -
         params["ctime_before"] = ctime_before
     if (using_datum := filters.get("using_datum")) is not None:
         params["using_datum"] = using_datum
+    if tags := filters.get("tags"):
+        params["tags"] = tags
     return params
 
 
@@ -406,12 +409,14 @@ async def fetch_failure_details(api: ValohaiAPI, execution_id: str) -> FailureDe
 
 def register(mcp: FastMCP, *, settings: Settings) -> None:
     @mcp.tool
-    async def list_executions(
+    async def list_executions(  # ruff: ignore[too-many-arguments]  # filters are MCP tool parameters
         only_mine: bool = True,
         project_id: str | None = None,
         status: ExecutionStatus | None = None,
         step: str | None = None,
         limit: int = 10,
+        *,
+        tags: list[str] | None = None,
     ) -> list[ExecutionSummary]:
         """
         List the most recent executions, newest first. By default only the current user's executions, in any
@@ -424,12 +429,13 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
                 (created, queued, started or stopping).
             step: Only executions whose step name starts with this (case-sensitive); * is a wildcard, as in *eval*.
             limit: How many executions to return, at most 50.
+            tags: Only executions with all of these tags, counting tags from their task and pipeline.
         """
         api = get_request_api(settings)
         creator = await fetch_current_user_id(api) if only_mine else None
         return await fetch_executions(
             api,
-            filters={"creator": creator, "project": project_id, "status": status, "step": step},
+            filters={"creator": creator, "project": project_id, "status": status, "step": step, "tags": tags},
             limit=limit,
         )
 

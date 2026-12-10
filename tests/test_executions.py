@@ -106,13 +106,15 @@ async def test_list_executions(
     assert result.structured_content == {"result": [EXECUTION_SUMMARY]}
 
 
-async def test_list_executions_by_step(server: ASGIServer, valohai_api: respx.MockRouter):
+async def test_list_executions_by_step_and_tags(server: ASGIServer, valohai_api: respx.MockRouter):
     list_route = valohai_api.get("executions/").respond(json={"next": None, "previous": None, "results": []})
 
     async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
-        await client.call_tool("list_executions", {"step": "train"})
+        await client.call_tool("list_executions", {"step": "train", "tags": ["train", "eval"]})
 
-    assert dict(list_route.calls.last.request.url.params) == {
+    query = list_route.calls.last.request.url.params
+    assert query.get_list("tags") == ["train", "eval"]
+    assert dict(query.remove("tags")) == {
         "ordering": "-ctime",
         "limit": "10",
         "no_count": "1",
