@@ -115,10 +115,17 @@ async def find_projects(api: ValohaiAPI, git_remote_url: str | None, name: str |
         if name is not None:
             criteria.append(f"name {name!r}")
         searched = " among the repositories and projects searched" if truncated else ""
+        if truncated:
+            action = "The search was incomplete; ask the user to identify the project. Do not create one."
+        elif git_remote_url is not None and name is None:
+            action = (
+                "For a pushed remote, read its default branch and HEAD with `git ls-remote --symref origin HEAD` "
+                "and call suggest_project_settings. Stop if there is no pushed HEAD."
+            )
+        else:
+            action = "Search by the remote alone before proposing a new project."
         raise ToolError(
-            f"PROJECT_NOT_FOUND: no Valohai project you can access matches {' and '.join(criteria)}{searched}. "
-            "Check the remote with `git remote -v` and ask the user which Valohai project it belongs to; the project "
-            "may not exist yet or may not be connected to this repository. These tools can't create projects."
+            f"PROJECT_NOT_FOUND: no Valohai project you can access matches {' and '.join(criteria)}{searched}. {action}"
         )
     matches.sort(key=lambda m: m["name"])
     return {"matches": matches[:MAX_MATCHES], "total": len(matches), "search_truncated": truncated}
@@ -343,7 +350,8 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         `git remote get-url origin` and pass it as git_remote_url. SSH and HTTPS forms of a remote match alike.
 
         Returns every match, each with its owner/name, ID, owner, URL and the matching repository URLs. If there
-        is more than one, ask the user which project they mean. With no match, it fails with PROJECT_NOT_FOUND.
+        is more than one or search_truncated is true, confirm the project with the user. With no match it fails
+        with PROJECT_NOT_FOUND; only a complete search by remote alone can lead to project creation.
 
         Args:
             git_remote_url: The repository's remote URL, such as git@github.com:acme/churn.git.
