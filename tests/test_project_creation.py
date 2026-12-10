@@ -114,7 +114,10 @@ async def test_create_preserves_api_rejection(
     assert not unlinked["link"].called
 
 
-async def test_invalid_remote_keeps_created_project(token_server: ASGIServer, unlinked: respx.MockRouter):
+@pytest.mark.parametrize("default_store", [None, "c34f43da-31a6-4385-b589-0e31918b51c4"])
+async def test_invalid_remote_keeps_created_project(
+    token_server: ASGIServer, unlinked: respx.MockRouter, default_store: str | None
+):
     remote = "gitlab.example.com:acme/churn.git"
     unlinked["create"].respond(201, json={**CHURN, "repository": None})
     unlinked.post("repositories/", json={"project": PROJECT_ID, **LINK, "url": remote}).respond(
@@ -122,13 +125,19 @@ async def test_invalid_remote_keeps_created_project(token_server: ASGIServer, un
     )
     async with token_server.client() as client:
         result = await client.call_tool(
-            "create_project", {**CREATE, "settings": {**SETTINGS, "git_remote_url": remote}}
+            "create_project",
+            {**CREATE, "settings": {**SETTINGS, "git_remote_url": remote, "default_store": default_store}},
         )
     assert result.structured_content == {
         **HANDOFF,
         "fetch_status": "not_started",
         "next": "check_repository",
-        "message": 'Check repository settings on the created project; do not recreate it. Valohai API request POST repositories/ failed with HTTP 400: {"url":["SSH remote requires a username."]}',
+        "message": 'Check repository settings on the created project; do not recreate it. Valohai API request POST repositories/ failed with HTTP 400: {"url":["SSH remote requires a username."]}'
+        + (
+            " Approved settings not applied: default_store. Apply them in project settings before running."
+            if default_store
+            else ""
+        ),
     }
 
 
