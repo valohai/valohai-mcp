@@ -19,6 +19,7 @@ dev = [
     "pytest>=9",
     "pytest-asyncio>=1.2",
     "respx>=0.22",
+    "watchfiles>=1.3.0",
 ]
 
 [build-system]
