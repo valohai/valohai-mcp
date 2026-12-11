@@ -311,6 +311,9 @@ def describe_resource(
         return None
     # a 0 total means unknown: some VM dispatch runs report 0
     total = peak.get(total_key) or None
+    # a 0 peak against an unknown total wasn't recorded, such as version 1 GPU memory or some VM dispatch runs' memory
+    if used == 0 and total is None:
+        return None
     return {
         "peak": round(used / divisor, digits),
         "total": round(total / divisor, digits) if total is not None else None,

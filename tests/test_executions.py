@@ -202,7 +202,7 @@ async def test_latest_failure_details(server: ASGIServer, valohai_api: respx.Moc
                     "time": 1795091984.837083,
                     "cpu_usage": 0.0,
                     "num_cpus": 1,
-                    # some VM dispatch runs report 0 totals
+                    # some VM dispatch runs report 0 for both memory used and its total
                     "memory_usage_kb": 0,
                     "memory_total_kb": 0,
                     # without GPUs, the GPU fields are null
@@ -279,7 +279,7 @@ async def test_latest_failure_details(server: ASGIServer, valohai_api: respx.Moc
         },
         "peak_usage": {
             "cpu_cores": {"peak": 0.0, "total": 1.0},
-            "memory_mib": {"peak": 0.0, "total": None},
+            "memory_mib": None,
             "gpus": None,
             "gpu_memory_mib": None,
         },
@@ -508,8 +508,7 @@ async def test_compare_peak_usage_from_version_1_stats(server: ASGIServer, valoh
         "cpu_cores": {"peak": 2.18, "total": None},
         "memory_mib": {"peak": 777.3, "total": 7344.4},
         "gpus": None,
-        # version 1 stats report missing GPU memory as 0
-        "gpu_memory_mib": {"peak": 0.0, "total": None},
+        "gpu_memory_mib": None,
     }
 
 
