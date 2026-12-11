@@ -474,6 +474,36 @@ async def test_compare_peak_usage(server: ASGIServer, valohai_api: respx.MockRou
     }
 
 
+async def test_compare_peak_usage_from_version_1_stats(server: ASGIServer, valohai_api: respx.MockRouter):
+    """Version 1 stats derive the CPU total from the peak CPU use, so the total is unknown; the peak stays."""
+    baseline_stats = {
+        "stats": {
+            "time": 1796998797.5551658,
+            "version": 1,
+            "peak": {
+                "time": 1796998797.5551658,
+                "cpu_usage": 2.178506407633588,
+                "num_cpus": 2,
+                "memory_usage_kb": 795964,
+                "memory_total_kb": 7520708,
+                "gpu_usage": 0.0,
+                "num_gpus": None,
+                "gpu_memory_usage_kb": 0,
+                "gpu_memory_total_kb": 0,
+                "network_rx_kb": None,
+                "network_tx_kb": None,
+            },
+        },
+    }
+    mock_detail(valohai_api, BASELINE, stats=baseline_stats)
+    mock_detail(valohai_api, CANDIDATE)
+
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        result = await client.call_tool("compare_executions", {"baseline": BASELINE_ID, "candidate": CANDIDATE_ID})
+
+    assert result.structured_content["baseline"]["peak_usage"]["cpu_cores"] == {"peak": 2.18, "total": None}
+
+
 async def test_compare_commit_links(server: ASGIServer, valohai_api: respx.MockRouter):
     """A commit on a known Git host has a link; the API gives none for ad-hoc commits and unknown hosts."""
     commit_url = "https://github.com/alice/gpu-test/commit/4601587"

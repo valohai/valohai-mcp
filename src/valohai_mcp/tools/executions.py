@@ -322,6 +322,9 @@ def describe_usage(stats: JSONObject | None) -> Usage | None:
     if stats is None:
         return None
     peak = stats["stats"]["peak"]
+    if stats["stats"]["version"] == 1:
+        # version 1 stats derive num_cpus from the peak CPU usage, not from what the execution had
+        peak = {**peak, "num_cpus": None}
     return {
         "cpu_cores": describe_resource(peak, "cpu_usage", "num_cpus", digits=2),
         "memory_mib": describe_resource(peak, "memory_usage_kb", "memory_total_kb", divisor=1024, digits=1),
