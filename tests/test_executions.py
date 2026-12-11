@@ -176,6 +176,56 @@ async def test_find_executions_by_input(server: ASGIServer, valohai_api: respx.M
     assert last_page.structured_content == {"executions": [BOB_SUMMARY], "next_offset": None}
 
 
+async def test_get_execution_inputs(server: ASGIServer, valohai_api: respx.MockRouter, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(executions, "MAX_INPUT_GROUPS", 2)
+    monkeypatch.setattr(executions, "MAX_INPUT_SOURCES", 5)
+    uploaded_id = "01a25027-f6fb-d094-3ba2-5cc38e1c1963"
+    signed = "https://storage.example/file?sig=private"
+    source = {"datum_id": DATUM_ID, "uri": f"datum://{DATUM_ID}", "urls": [signed]}
+    omitted = {"datum_id": "01a25027-f6fb-d094-3ba2-5cc38e1c1964"}
+    inputs = [
+        {"name": "train", "urls": [signed], "sources": [source]},
+        {
+            "name": "validation",
+            "sources": [
+                source,
+                {"datum_id": uploaded_id},
+                {"uri": signed},
+                {"query": {"label": "validation"}, "urls": [signed]},
+                omitted,
+            ],
+        },
+        {"name": "test", "sources": [omitted]},
+    ]
+    project = EXECUTION["project"]
+    valohai_api.get(f"executions/{project}:4/", params=DETAIL_PARAMS).respond(json={"inputs": inputs})
+    producer = {"id": BOB_EXECUTION_ID, "counter": 3, "step": "preprocess", "status": "complete"}
+    produced = valohai_api.get(f"data/{DATUM_ID}/").respond(json={"output_execution": {**producer, "url": signed}})
+    uploaded = valohai_api.get(f"data/{uploaded_id}/").respond(json={"output_execution": None})
+
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        result = await client.call_tool("get_execution_inputs", {"execution": "#4", "project_id": project})
+
+    datum = {"datum": f"datum://{DATUM_ID}", "producer": producer}
+    assert result.structured_content == {
+        "inputs": [
+            {"name": "train", "sources": [datum], "sources_omitted": 0},
+            {
+                "name": "validation",
+                "sources": [
+                    datum,
+                    {"datum": f"datum://{uploaded_id}", "producer": None},
+                    {"scheme": "https"},
+                    {"scheme": None},
+                ],
+                "sources_omitted": 1,
+            },
+        ],
+        "inputs_omitted": 1,
+    }
+    assert produced.call_count == uploaded.call_count == 1
+
+
 async def test_latest_failure_details(server: ASGIServer, valohai_api: respx.MockRouter):
     list_route = valohai_api.get("executions/").respond(json={"next": None, "previous": None, "results": [EXECUTION]})
     valohai_api.get(f"executions/{EXECUTION_ID}/", params=DETAIL_PARAMS).respond(json=EXECUTION_DETAIL)
