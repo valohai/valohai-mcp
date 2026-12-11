@@ -1,3 +1,4 @@
+from http import HTTPStatus
 from unittest import mock
 
 import httpx
@@ -192,6 +193,7 @@ async def test_latest_failure_details(server: ASGIServer, valohai_api: respx.Moc
         },
     )
     valohai_api.get(f"executions/{EXECUTION_ID}/alerts/").respond(json=[])
+    valohai_api.get(f"executions/{EXECUTION_ID}/stats/").respond(HTTPStatus.NO_CONTENT)
     valohai_api.get(f"executions/{EXECUTION_ID}/events/").respond(
         json={
             "total": 300,
@@ -274,6 +276,7 @@ async def test_failure_details_by_url(server: ASGIServer, valohai_api: respx.Moc
     valohai_api.get(f"executions/{EXECUTION_ID}/", params=DETAIL_PARAMS).respond(json=EXECUTION_DETAIL)
     valohai_api.get(f"executions/{EXECUTION_ID}/status-events/").respond(json={"total": 0, "status_events": []})
     valohai_api.get(f"executions/{EXECUTION_ID}/alerts/").respond(json=[])
+    valohai_api.get(f"executions/{EXECUTION_ID}/stats/").respond(HTTPStatus.NO_CONTENT)
     valohai_api.get(f"executions/{EXECUTION_ID}/events/").respond(
         json={"total": 0, "limit": 150, "truncated": False, "events": []},
     )
@@ -292,6 +295,7 @@ async def test_failure_details_by_counter(server: ASGIServer, valohai_api: respx
     valohai_api.get(f"executions/{execution}/", params=DETAIL_PARAMS).respond(json=EXECUTION_DETAIL)
     valohai_api.get(f"executions/{execution}/status-events/").respond(json={"total": 0, "status_events": []})
     valohai_api.get(f"executions/{execution}/alerts/").respond(json=[])
+    valohai_api.get(f"executions/{execution}/stats/").respond(HTTPStatus.NO_CONTENT)
     valohai_api.get(f"executions/{execution}/events/").respond(
         json={"total": 0, "limit": 150, "truncated": False, "events": []},
     )
@@ -342,11 +346,13 @@ def mock_detail(
 ) -> None:
     """
     Mock the detail of `execution` (a list entry), at its ID or at `path_id`, with `fields` changed,
-    and its metadata stream (empty by default).
+    its metadata stream (empty by default) and its stats (none recorded).
     """
     detail = {**EXECUTION_DETAIL, "id": execution["id"], "counter": execution["counter"], **fields}
     valohai_api.get(f"executions/{path_id or execution['id']}/", params=DETAIL_PARAMS).respond(json=detail)
     valohai_api.get(f"executions/{path_id or execution['id']}/metadata/").respond(json=metadata or [])
+    # the API answers 204 when it recorded no stats
+    valohai_api.get(f"executions/{path_id or execution['id']}/stats/").respond(HTTPStatus.NO_CONTENT)
 
 
 def mock_list(valohai_api: respx.MockRouter, *executions: dict) -> respx.Route:
@@ -763,6 +769,7 @@ async def test_compare_execution_not_found(server: ASGIServer, valohai_api: resp
     not_found = {"message": "Not found.", "code": "not_found"}
     valohai_api.get(f"executions/{path_id}/").respond(404, json=not_found)
     valohai_api.get(f"executions/{path_id}/metadata/").respond(404, json=not_found)
+    valohai_api.get(f"executions/{path_id}/stats/").respond(HTTPStatus.NOT_FOUND, json=not_found)
     arguments = {"baseline": BASELINE_ID, "candidate": "#57", "project_id": EXECUTION["project"]}
 
     async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
