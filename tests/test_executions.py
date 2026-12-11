@@ -475,7 +475,10 @@ async def test_compare_peak_usage(server: ASGIServer, valohai_api: respx.MockRou
 
 
 async def test_compare_peak_usage_from_version_1_stats(server: ASGIServer, valohai_api: respx.MockRouter):
-    """Version 1 stats derive the CPU total from the peak CPU use, so the total is unknown; the peak stays."""
+    """
+    Version 1 stats derive the CPU total from the peak CPU use, so the total is unknown; the peak stays.
+    Their GPU use is an average over an unknown number of GPUs, so it's left out.
+    """
     baseline_stats = {
         "stats": {
             "time": 1796998797.5551658,
@@ -501,7 +504,51 @@ async def test_compare_peak_usage_from_version_1_stats(server: ASGIServer, valoh
     async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
         result = await client.call_tool("compare_executions", {"baseline": BASELINE_ID, "candidate": CANDIDATE_ID})
 
-    assert result.structured_content["baseline"]["peak_usage"]["cpu_cores"] == {"peak": 2.18, "total": None}
+    assert result.structured_content["baseline"]["peak_usage"] == {
+        "cpu_cores": {"peak": 2.18, "total": None},
+        "memory_mib": {"peak": 777.3, "total": 7344.4},
+        "gpus": None,
+        # version 1 stats report missing GPU memory as 0
+        "gpu_memory_mib": {"peak": 0.0, "total": None},
+    }
+
+
+async def test_compare_peak_usage_with_several_gpus(server: ASGIServer, valohai_api: respx.MockRouter):
+    """
+    With more than one GPU, GPU use is left out, since its units depend on what collected the stats;
+    GPU memory, summed over the GPUs, stays.
+    """
+    baseline_stats = {
+        "stats": {
+            "time": 1794485425.8532956,
+            "version": 2,
+            "peak": {
+                "time": 1794485425.8532956,
+                "cpu_usage": 0.00005292282088620762,
+                "num_cpus": 48,
+                "memory_usage_kb": 1840,
+                "memory_total_kb": 195485552,
+                "gpu_usage": 0.0,
+                "num_gpus": 4,
+                "gpu_memory_usage_kb": 0,
+                "gpu_memory_total_kb": 62914560,
+                "network_rx_kb": 1,
+                "network_tx_kb": 0,
+            },
+        },
+    }
+    mock_detail(valohai_api, BASELINE, stats=baseline_stats)
+    mock_detail(valohai_api, CANDIDATE)
+
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        result = await client.call_tool("compare_executions", {"baseline": BASELINE_ID, "candidate": CANDIDATE_ID})
+
+    assert result.structured_content["baseline"]["peak_usage"] == {
+        "cpu_cores": {"peak": 0.0, "total": 48.0},
+        "memory_mib": {"peak": 1.8, "total": 190903.9},
+        "gpus": None,
+        "gpu_memory_mib": {"peak": 0.0, "total": 61440.0},
+    }
 
 
 async def test_compare_commit_links(server: ASGIServer, valohai_api: respx.MockRouter):

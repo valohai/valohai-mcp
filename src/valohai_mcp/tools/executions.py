@@ -328,7 +328,8 @@ def describe_usage(stats: JSONObject | None) -> Usage | None:
     return {
         "cpu_cores": describe_resource(peak, "cpu_usage", "num_cpus", digits=2),
         "memory_mib": describe_resource(peak, "memory_usage_kb", "memory_total_kb", divisor=1024, digits=1),
-        "gpus": describe_resource(peak, "gpu_usage", "num_gpus", digits=2),
+        # GPU use is averaged over the GPUs on VMs but summed on Kubernetes; with one GPU, both are GPUs busy
+        "gpus": describe_resource(peak, "gpu_usage", "num_gpus", digits=2) if peak.get("num_gpus") == 1 else None,
         "gpu_memory_mib": describe_resource(peak, "gpu_memory_usage_kb", "gpu_memory_total_kb", divisor=1024, digits=1),
     }
 
@@ -571,7 +572,8 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         peak_usage: each resource's peak and total; CPU and GPUs in cores and GPUs busy, (GPU) memory in MiB.
         Kubernetes totals are pod limits; GPU totals sum all GPUs. Peaks are sampled per resource, so they can
         come from different moments, miss spikes or exceed the total. Peak memory near its total suggests an
-        out-of-memory kill. Null: a total when unknown, a resource without data, peak_usage without stats.
+        out-of-memory kill. Null: a total when unknown, a resource without data, gpus with more than one GPU,
+        peak_usage without stats.
 
         Args:
             execution: The execution's ID, URL or counter (#57 or 57). Without it, the current user's latest
@@ -605,7 +607,7 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         peak_usage: each resource's peak and total; CPU and GPUs in cores and GPUs busy, (GPU) memory in MiB.
         Kubernetes totals are pod limits; GPU totals sum all GPUs. Peaks are sampled per resource, so they can
         come from different moments, miss spikes or exceed the total; while a run runs, they're the peaks so far.
-        Null: a total when unknown, a resource without data, peak_usage without stats.
+        Null: a total when unknown, a resource without data, gpus with more than one GPU, peak_usage without stats.
         An input's sources name the datum, dataset version or model version it came from,
         or the wildcard or parameter template its URLs were expanded from.
         The same ID means the same data, but two versions can hold the same files:
