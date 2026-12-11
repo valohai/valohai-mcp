@@ -116,6 +116,7 @@ class ExecutionComparison(TypedDict):
 class FailureDetails(TypedDict):
     execution: ExecutionSummary
     what_ran: WhatRan
+    peak_usage: Usage | None  # None when Valohai recorded no stats
     alerts: JSONValue
     status_log: list[str]
     log_tail: LogTail
@@ -440,16 +441,18 @@ def summarize_metrics(
 
 
 async def fetch_failure_details(api: ValohaiAPI, execution_id: str) -> FailureDetails:
-    detail, status_events, alerts, events = await asyncio.gather(
+    detail, status_events, alerts, stats, events = await asyncio.gather(
         api.get(f"executions/{execution_id}/", {"include": "input_sources"}),
         api.get(f"executions/{execution_id}/status-events/", {"limit": STATUS_LOG_LINES}),
         api.get(f"executions/{execution_id}/alerts/"),
+        fetch_stats(api, execution_id),
         api.get(f"executions/{execution_id}/events/", {"limit": LOG_TAIL_LINES}),
     )
     log_events = events["events"]
     return {
         "execution": summarize_execution(detail),
         "what_ran": describe_what_ran(detail),
+        "peak_usage": describe_usage(stats),
         "alerts": alerts,
         "status_log": [format_log_line(e) for e in status_events["status_events"]],
         "log_tail": {
@@ -535,8 +538,13 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         """
         Collect what is needed to explain why an execution failed:
         what was run (step, command, image, environment, runtime config, parameters, inputs with their sources),
-        the platform status log (setup, container exit code),
+        its peak resource usage, the platform status log (setup, container exit code),
         alerts, and the end of the stdout/stderr log.
+
+        peak_usage: each resource's peak and total; CPU and GPUs in cores and GPUs busy, (GPU) memory in MiB.
+        Kubernetes totals are pod limits; GPU totals sum all GPUs. Peaks are sampled per resource, so they can
+        come from different moments, miss spikes or exceed the total. Peak memory near its total suggests an
+        out-of-memory kill. Null: a total when unknown, a resource without data, peak_usage without stats.
 
         Args:
             execution: The execution's ID, URL or counter (#57 or 57). Without it, the current user's latest

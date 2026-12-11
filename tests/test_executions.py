@@ -193,7 +193,29 @@ async def test_latest_failure_details(server: ASGIServer, valohai_api: respx.Moc
         },
     )
     valohai_api.get(f"executions/{EXECUTION_ID}/alerts/").respond(json=[])
-    valohai_api.get(f"executions/{EXECUTION_ID}/stats/").respond(HTTPStatus.NO_CONTENT)
+    valohai_api.get(f"executions/{EXECUTION_ID}/stats/").respond(
+        json={
+            "stats": {
+                "time": 1795091984.837083,
+                "version": 2,
+                "peak": {
+                    "time": 1795091984.837083,
+                    "cpu_usage": 0.0,
+                    "num_cpus": 1,
+                    # some VM dispatch runs report 0 totals
+                    "memory_usage_kb": 0,
+                    "memory_total_kb": 0,
+                    # without GPUs, the GPU fields are null
+                    "gpu_usage": None,
+                    "num_gpus": None,
+                    "gpu_memory_usage_kb": None,
+                    "gpu_memory_total_kb": None,
+                    "network_rx_kb": 0,
+                    "network_tx_kb": 0,
+                },
+            },
+        },
+    )
     valohai_api.get(f"executions/{EXECUTION_ID}/events/").respond(
         json={
             "total": 300,
@@ -254,6 +276,12 @@ async def test_latest_failure_details(server: ASGIServer, valohai_api: respx.Moc
                     "sources": [],
                 },
             ],
+        },
+        "peak_usage": {
+            "cpu_cores": {"peak": 0.0, "total": 1.0},
+            "memory_mib": {"peak": 0.0, "total": None},
+            "gpus": None,
+            "gpu_memory_mib": None,
         },
         "alerts": [],
         "status_log": ["2026-11-10T08:18:26.032000 [status] container finished with return code 1"],
