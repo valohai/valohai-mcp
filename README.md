@@ -10,7 +10,7 @@ This is a research preview: tools, their output and the hosted server may change
 claude mcp add --transport http valohai https://mcp.valohai.com/mcp
 ```
 
-Then run `/mcp` in Claude Code, choose `valohai` and sign in to Valohai. Ask "find my latest failed execution and explain what happened", or run `/mcp__valohai__explain_latest_failure`.
+Then run `/mcp` in Claude Code, choose `valohai` and sign in to Valohai. Ask "find my latest failed execution and explain what happened", or run `/mcp__valohai__explain_latest_failure`. In a repository with a Valohai project, ask "run my training step on Valohai", or run `/mcp__valohai__run_step`.
 
 Signing in gives the server a Valohai access token. A read-only token (`api:read` scope) can't change data; a full one (`api` scope) can. The tools see only what you can see in Valohai.
 
@@ -72,11 +72,46 @@ The server refuses requests whose `Host` isn't localhost or the host of `VALOHAI
 
 | Name                            | Kind   | What it does                                                                                                                                   |
 | ------------------------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `get_context`                   | tool   | Orientation: the user's projects, or for one project its newest commit and what it defines, environments, and unfinished and recent work      |
+| `get_context`                   | tool   | Orientation: the user's projects, or for one project its newest commit and what it defines, environments, and unfinished and recent work       |
+| `find_project`                  | tool   | The projects for a Git remote URL (SSH and HTTPS forms alike) and/or a project name                                                            |
+| `list_steps`                    | tool   | The steps of a project's `valohai.yaml` at a commit or branch, with their parameters, inputs and environment                                   |
+| `list_environments`             | tool   | The environments a project can run in, the default first: GPU, description, price per hour, queue length                                       |
+| `start_execution`               | tool   | Start a step at a pushed commit, after checking parameters, inputs and environment; `dry_run` only checks                                      |
+| `get_execution_status`          | tool   | How an execution is doing: status, latest metrics, CPU, memory and GPU use, and log lines since a cursor                                       |
+| `get_execution_logs`            | tool   | An execution's log: the last lines, or the lines since a cursor                                                                                |
+| `get_execution_report`          | tool   | A finished execution's summary: what ran, outcome, timing, price, metrics, hardware use and outputs                                            |
+| `stop_execution`                | tool   | Stop a queued or running execution                                                                                                             |
 | `list_executions`               | tool   | The most recent executions, by default only the user's own; can be filtered by status, step and tags                                           |
 | `get_execution_failure_details` | tool   | For one execution, given by ID, URL or counter (by default the user's latest failure): what ran, the status log, alerts and the end of the log |
 | `compare_executions`            | tool   | Two executions side by side (by default the user's latest and the previous one of its step): what each is, what it ran, its price and metrics  |
 | `explain_latest_failure`        | prompt | "Find my latest failed execution and explain what happened"                                                                                    |
+| `run_step`                      | prompt | "Run a step of this repository on Valohai, follow it, and report on it when it finishes"                                                       |
+
+## Run a step and follow it
+
+The server can't see your machine, so the agent reads the Git remote and branch locally and passes them in, and only pushed commits can run: Valohai fetches them from your Git host. Starting an execution needs a token that can make changes (scope `api`) and costs money, so the agent confirms what it will run first.
+
+> **You:** Run my training step with learning_rate=0.01
+>
+> **Agent:** _(runs `git remote get-url origin` and `git branch --show-current`, then calls `find_project`, `list_steps` and `start_execution` with `dry_run`)_ I'll run `train` in acme/churn at commit `4c305af` (main) on `aws-gpu` (1x T4, $0.53/h), with epochs=10, learning_rate=0.01 and dataset `s3://acme/data.csv`. Start it?
+>
+> **You:** Yes
+>
+> **Agent:** _(calls `start_execution`)_ Started #42: https://app.valohai.com/p/acme/churn/execution/…/
+>
+> **You:** How is it doing?
+>
+> **Agent:** _(calls `get_execution_status` with the cursor from its last call)_ It's at epoch 6 of 10 after 4 min; loss is down from 2.31 to 0.84. The GPU is at 92 %.
+>
+> **You:** Tell me when it's done.
+>
+> **Agent:** _(calls `get_execution_status` every minute until it has finished, then `get_execution_report`)_ #42 completed in 7 min 12 s (38 s queued), for $0.06. Final loss 0.61 (best 0.59 at epoch 9), accuracy 0.83. It saved `model.pt` (44 MB, `datum://…`).
+
+No tool waits for a run: each call returns at once, and the agent follows a run by calling `get_execution_status` again with the `next_cursor` it got, which returns only the log lines since. The alternatives in MCP don't fit yet:
+
+- Progress notifications belong to one tool call, so they would need a call that lasts as long as the run, minutes to hours, past what clients and proxies keep a request open for.
+- Resource subscriptions (`resources/subscribe`) would let the server tell the client that an execution changed, but the server would have to poll Valohai for every subscribed execution and hold a stream open to each client, and clients don't yet turn an update into a turn of the conversation by themselves.
+- Tasks, which newer MCP versions add for long-running work, are the closest fit: a tool call that runs in the background and that the client polls. Starting and following a run could move to them once the target clients and FastMCP support them well; the polling tools stay useful for runs started elsewhere.
 
 ## How it works
 
