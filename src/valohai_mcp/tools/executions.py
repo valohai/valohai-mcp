@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import dataclass
 from http import HTTPStatus
 from typing import Literal, TypedDict
 from urllib.parse import urlsplit
@@ -329,12 +330,21 @@ def describe_usage(stats: JSONObject | None) -> Usage | None:
     }
 
 
+@dataclass(frozen=True)
+class FetchedExecution:
+    """What the API gives about one side of a comparison."""
+
+    detail: JSONObject
+    metadata_stream: list[JSONObject]
+    stats: JSONObject | None  # None when Valohai recorded no stats
+
+
 async def fetch_compared_execution(
     api: ValohaiAPI, execution_id: str, *, side: str, reference: str
-) -> tuple[JSONObject, JSONObject, JSONObject | None]:
+) -> FetchedExecution:
     """The detail, metadata stream and stats of one side (`side`, given as `reference`) of a comparison."""
     try:
-        detail, stream, stats = await asyncio.gather(
+        detail, metadata_stream, stats = await asyncio.gather(
             api.get(f"executions/{execution_id}/", {"include": "input_sources"}),
             api.get(f"executions/{execution_id}/metadata/"),
             fetch_stats(api, execution_id),
@@ -346,7 +356,21 @@ async def fetch_compared_execution(
             f"Execution \"{reference}\" ({side}) wasn't found, or you don't have access to it. "
             "Check the ID, URL or counter, and project_id for a counter."
         ) from error
-    return detail, stream, stats
+    return FetchedExecution(detail, metadata_stream, stats)
+
+
+def describe_compared_execution(fetched: FetchedExecution, metric_keys: list[str] | None) -> ComparedExecution:
+    """One side of a comparison, from what the API gave about it; only the metrics in `metric_keys` if given."""
+    metrics, metrics_left_out, metrics_omitted = summarize_metrics(fetched.detail, fetched.metadata_stream, metric_keys)
+    return {
+        "execution": summarize_execution(fetched.detail),
+        "what_ran": describe_what_ran(fetched.detail),
+        "price_usd": fetched.detail["price"],
+        "peak_usage": describe_usage(fetched.stats),
+        "metrics": metrics,
+        "metrics_left_out": metrics_left_out,
+        "metrics_omitted": metrics_omitted,
+    }
 
 
 def describe_what_ran(detail: JSONObject) -> WhatRan:
@@ -561,7 +585,7 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         return await fetch_failure_details(api, api_execution_id(execution, project_id))
 
     @mcp.tool
-    async def compare_executions(  # ruff: ignore[too-many-locals]  # todo: build each side in a helper, then drop this
+    async def compare_executions(
         baseline: str = "previous",
         candidate: str = "latest",
         project_id: str | None = None,
@@ -602,48 +626,19 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         if baseline == "previous":
             # the baseline depends on the candidate, so they're fetched one after the other
             candidate_id = await fetch_execution_id(api, candidate, project_id, creator=creator)
-            candidate_detail, candidate_stream, candidate_stats = await fetch_compared_execution(
-                api, candidate_id, side="candidate", reference=candidate
-            )
-            baseline_id = await fetch_previous_execution_id(api, candidate_detail, creator=creator)
-            baseline_detail, baseline_stream, baseline_stats = await fetch_compared_execution(
-                api, baseline_id, side="baseline", reference=baseline
-            )
+            fetched_candidate = await fetch_compared_execution(api, candidate_id, side="candidate", reference=candidate)
+            baseline_id = await fetch_previous_execution_id(api, fetched_candidate.detail, creator=creator)
+            fetched_baseline = await fetch_compared_execution(api, baseline_id, side="baseline", reference=baseline)
         else:
             baseline_id, candidate_id = await asyncio.gather(
                 fetch_execution_id(api, baseline, project_id, creator=creator),
                 fetch_execution_id(api, candidate, project_id, creator=creator),
             )
-            (
-                (baseline_detail, baseline_stream, baseline_stats),
-                (candidate_detail, candidate_stream, candidate_stats),
-            ) = await asyncio.gather(
+            fetched_baseline, fetched_candidate = await asyncio.gather(
                 fetch_compared_execution(api, baseline_id, side="baseline", reference=baseline),
                 fetch_compared_execution(api, candidate_id, side="candidate", reference=candidate),
             )
-        baseline_metrics, baseline_metrics_left_out, baseline_metrics_omitted = summarize_metrics(
-            baseline_detail, baseline_stream, metric_keys
-        )
-        candidate_metrics, candidate_metrics_left_out, candidate_metrics_omitted = summarize_metrics(
-            candidate_detail, candidate_stream, metric_keys
-        )
         return {
-            "baseline": {
-                "execution": summarize_execution(baseline_detail),
-                "what_ran": describe_what_ran(baseline_detail),
-                "price_usd": baseline_detail["price"],
-                "peak_usage": describe_usage(baseline_stats),
-                "metrics": baseline_metrics,
-                "metrics_left_out": baseline_metrics_left_out,
-                "metrics_omitted": baseline_metrics_omitted,
-            },
-            "candidate": {
-                "execution": summarize_execution(candidate_detail),
-                "what_ran": describe_what_ran(candidate_detail),
-                "price_usd": candidate_detail["price"],
-                "peak_usage": describe_usage(candidate_stats),
-                "metrics": candidate_metrics,
-                "metrics_left_out": candidate_metrics_left_out,
-                "metrics_omitted": candidate_metrics_omitted,
-            },
+            "baseline": describe_compared_execution(fetched_baseline, metric_keys),
+            "candidate": describe_compared_execution(fetched_candidate, metric_keys),
         }
