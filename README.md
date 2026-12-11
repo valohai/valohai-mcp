@@ -74,6 +74,8 @@ The server refuses requests whose `Host` isn't localhost or the host of `VALOHAI
 | ------------------------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
 | `get_context`                   | tool   | Orientation: the user's projects, or for one project its newest commit and what it defines, environments, and unfinished and recent work       |
 | `find_project`                  | tool   | The projects for a Git remote URL (SSH and HTTPS forms alike) and/or a project name                                                            |
+| `suggest_project_settings`      | tool   | Suggest a name, owner and defaults for an unlinked repository, with the reasons for each                                                       |
+| `create_project`                | tool   | Preview project creation or, after approval, create the project, link its Git remote and verify the fetch                                      |
 | `list_steps`                    | tool   | The steps of a project's `valohai.yaml` at a commit or branch, with their parameters, inputs and environment                                   |
 | `list_environments`             | tool   | The environments a project can run in, the default first: GPU, description, price per hour, queue length                                       |
 | `start_execution`               | tool   | Start a step at a pushed commit, after checking parameters, inputs and environment; `dry_run` only checks                                      |
@@ -90,6 +92,8 @@ The server refuses requests whose `Host` isn't localhost or the host of `VALOHAI
 ## Run a step and follow it
 
 The server can't see your machine, so the agent reads the Git remote and branch locally and passes them in, and only pushed commits can run: Valohai fetches them from your Git host. Starting an execution needs a token that can make changes (scope `api`) and costs money, so the agent confirms what it will run first.
+
+If the pushed remote has no project, the agent proposes settings from your recent projects and asks before creating one. It returns the project ID, fetch outcome, and an optional `vh project link` command for your local folder. If setup is incomplete, fix the returned project rather than creating another. Approval to create a project does not start an execution.
 
 > **You:** Run my training step with learning_rate=0.01
 >
