@@ -1,4 +1,5 @@
 import asyncio
+import re
 from typing import Literal, TypedDict
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -20,6 +21,10 @@ MAX_LISTED_EXECUTIONS = 50
 PREVIOUS_SEARCH_PAGE_SIZE = 20
 PREVIOUS_SEARCH_MAX_PAGES = 3
 MAX_METRICS = 200
+MAX_INPUT_GROUPS = 20
+MAX_INPUT_SOURCES = 20
+MAX_INPUT_LABEL_LENGTH = 200
+URI_SCHEME = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]{0,31}):")
 
 # the API's status filter values; "incomplete" covers created, queued, started and stopping
 ExecutionStatus = Literal["created", "queued", "started", "stopping", "stopped", "error", "complete", "incomplete"]
@@ -55,6 +60,33 @@ class ExecutionFilters(TypedDict, total=False):
     ctime_before: str | None
     using_datum: str | None
     tags: list[str] | None
+
+
+class InputProducer(TypedDict):
+    id: str
+    counter: int
+    step: str
+    status: str
+
+
+class DatumSource(TypedDict):
+    datum: str
+    producer: InputProducer | None
+
+
+class OtherSource(TypedDict):
+    scheme: str | None
+
+
+class ExecutionInput(TypedDict):
+    name: str
+    sources: list[DatumSource | OtherSource]
+    sources_omitted: int
+
+
+class ExecutionInputs(TypedDict):
+    inputs: list[ExecutionInput]
+    inputs_omitted: int
 
 
 class WhatRan(TypedDict):
@@ -335,6 +367,26 @@ def describe_inputs(inputs: list[JSONObject]) -> list[JSONObject]:
     ]
 
 
+async def fetch_input_producer(api: ValohaiAPI, datum_id: str) -> InputProducer | None:
+    datum = await api.get(f"data/{datum_id}/")
+    producer = datum["output_execution"]
+    if producer is None:  # An uploaded datum, for example, has no producing execution.
+        return None
+    return {
+        "id": producer["id"],
+        "counter": producer["counter"],
+        "step": truncate(producer["step"], MAX_INPUT_LABEL_LENGTH),
+        "status": producer["status"],
+    }
+
+
+def summarize_input_source(source: JSONObject, producers: dict[str, InputProducer | None]) -> DatumSource | OtherSource:
+    if (datum_id := source.get("datum_id")) is not None:
+        return {"datum": f"datum://{datum_id}", "producer": producers[datum_id]}
+    scheme = URI_SCHEME.match(source.get("uri") or "")
+    return {"scheme": scheme[1].lower() if scheme else None}
+
+
 def is_plain_url(source: JSONObject) -> bool:
     """Whether an input source is nothing but a URL that expanded to itself."""
     # urls is missing when nothing was expanded, such as a wildcard that matched no files
@@ -469,6 +521,41 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
             "executions": [summarize_execution(row) for row in unique_rows.values()],
             # The API paginates raw rows, so advance by their count.
             "next_offset": offset + len(rows) if body["next"] is not None else None,
+        }
+
+    @mcp.tool
+    async def get_execution_inputs(execution: str, project_id: str | None = None) -> ExecutionInputs:
+        """List one execution's input datums and their producers. For downstream consumers, use find_executions_by_input.
+
+        Give an execution ID, URL, or counter with project_id. Returns up to 20 named inputs and 20 sources total.
+        Datums without a recorded producer have producer=null; other sources show only their URI scheme.
+        """
+        api = get_request_api(settings)
+        execution_id = api_execution_id(execution, project_id)
+        detail = await api.get(f"executions/{execution_id}/", {"include": "input_sources"})
+        inputs = detail["inputs"]
+        groups = []
+        remaining = MAX_INPUT_SOURCES
+        for item in inputs[:MAX_INPUT_GROUPS]:
+            sources = item["sources"][:remaining]
+            groups.append((item, sources))
+            remaining -= len(sources)
+
+        datum_ids = dict.fromkeys(
+            s["datum_id"] for _, sources in groups for s in sources if s.get("datum_id") is not None
+        )
+        fetched = await asyncio.gather(*(fetch_input_producer(api, datum_id) for datum_id in datum_ids))
+        producers = dict(zip(datum_ids, fetched, strict=True))
+        return {
+            "inputs": [
+                {
+                    "name": truncate(item["name"], MAX_INPUT_LABEL_LENGTH),
+                    "sources": [summarize_input_source(source, producers) for source in sources],
+                    "sources_omitted": len(item["sources"]) - len(sources),
+                }
+                for item, sources in groups
+            ],
+            "inputs_omitted": len(inputs) - len(groups),
         }
 
     @mcp.tool
