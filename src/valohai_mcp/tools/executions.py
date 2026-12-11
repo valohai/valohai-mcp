@@ -1,4 +1,5 @@
 import asyncio
+from http import HTTPStatus
 from typing import Literal, TypedDict
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -83,10 +84,25 @@ class Metric(TypedDict):
     max: float
 
 
+class ResourceUsage(TypedDict):
+    peak: float
+    total: float | None  # None when Valohai doesn't know what the execution had
+
+
+class Usage(TypedDict):
+    """An execution's peak usage of each resource; None for a resource with no data."""
+
+    cpu_cores: ResourceUsage | None
+    memory_mib: ResourceUsage | None
+    gpus: ResourceUsage | None
+    gpu_memory_mib: ResourceUsage | None
+
+
 class ComparedExecution(TypedDict):
     execution: ExecutionSummary
     what_ran: WhatRan
     price_usd: float  # an estimate while the execution runs
+    peak_usage: Usage | None  # None when Valohai recorded no stats
     metrics: dict[str, Metric]
     metrics_left_out: int
     metrics_omitted: int
@@ -273,14 +289,54 @@ async def fetch_previous_execution_id(api: ValohaiAPI, other: JSONObject, *, cre
     )
 
 
+async def fetch_stats(api: ValohaiAPI, execution_id: str) -> JSONObject | None:
+    """An execution's resource usage stats, if recorded."""
+    try:
+        return await api.get(f"executions/{execution_id}/stats/")
+    except ValohaiAPIError as error:
+        if error.status_code != HTTPStatus.NO_CONTENT:
+            raise
+        return None
+
+
+def describe_resource(
+    peak: JSONObject, used_key: str, total_key: str, *, divisor: int = 1, digits: int
+) -> ResourceUsage | None:
+    """One resource's peak use and total from a stats peak, divided by `divisor`; None when it has no data."""
+    # the API leaves out or nulls the fields it has no data for, such as GPU fields without GPUs
+    used = peak.get(used_key)
+    if used is None:
+        return None
+    # a 0 total means unknown: some VM dispatch runs report 0
+    total = peak.get(total_key) or None
+    return {
+        "peak": round(used / divisor, digits),
+        "total": round(total / divisor, digits) if total is not None else None,
+    }
+
+
+def describe_usage(stats: JSONObject | None) -> Usage | None:
+    """An execution's peak usage of CPU, memory and GPU from its stats, against what it had."""
+    if stats is None:
+        return None
+    peak = stats["stats"]["peak"]
+    return {
+        "cpu_cores": describe_resource(peak, "cpu_usage", "num_cpus", digits=2),
+        "memory_mib": describe_resource(peak, "memory_usage_kb", "memory_total_kb", divisor=1024, digits=1),
+        "gpus": describe_resource(peak, "gpu_usage", "num_gpus", digits=2),
+        "gpu_memory_mib": describe_resource(peak, "gpu_memory_usage_kb", "gpu_memory_total_kb", divisor=1024, digits=1),
+    }
+
+
 async def fetch_compared_execution(
     api: ValohaiAPI, execution_id: str, *, side: str, reference: str
-) -> tuple[JSONObject, JSONObject]:
-    """The detail and metadata stream of one side (`side`, given as `reference`) of a comparison."""
+) -> tuple[JSONObject, JSONObject, JSONObject | None]:
+    """The detail, metadata stream and stats of one side (`side`, given as `reference`) of a comparison."""
     try:
-        detail, stream = await asyncio.gather(
+        detail, stream, stats = await asyncio.gather(
             api.get(f"executions/{execution_id}/", {"include": "input_sources"}),
             api.get(f"executions/{execution_id}/metadata/"),
+            fetch_stats(api, execution_id),
         )
     except ValohaiAPIError as error:
         if error.status_code != 404:
@@ -289,7 +345,7 @@ async def fetch_compared_execution(
             f"Execution \"{reference}\" ({side}) wasn't found, or you don't have access to it. "
             "Check the ID, URL or counter, and project_id for a counter."
         ) from error
-    return detail, stream
+    return detail, stream, stats
 
 
 def describe_what_ran(detail: JSONObject) -> WhatRan:
@@ -497,7 +553,7 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         return await fetch_failure_details(api, api_execution_id(execution, project_id))
 
     @mcp.tool
-    async def compare_executions(
+    async def compare_executions(  # ruff: ignore[too-many-locals]  # todo: build each side in a helper, then drop this
         baseline: str = "previous",
         candidate: str = "latest",
         project_id: str | None = None,
@@ -508,9 +564,13 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         Compare two executions side by side:
         for each, which execution it is (step, status, duration),
         what it ran (commit, image, environment, runtime config, command, parameters and inputs with their sources)
-        its price in USD (an estimate while it runs),
+        its price in USD (an estimate while it runs), its peak resource usage,
         and its numeric metrics: each one's final value, min and max (metrics_left_out counts other metadata keys).
         Metrics are capped per execution; metrics_omitted counts the numeric metrics past the cap.
+        peak_usage: each resource's peak and total; CPU and GPUs in cores and GPUs busy, (GPU) memory in MiB.
+        Kubernetes totals are pod limits; GPU totals sum all GPUs. Peaks are sampled per resource, so they can
+        come from different moments, miss spikes or exceed the total; while a run runs, they're the peaks so far.
+        Null: a total when unknown, a resource without data, peak_usage without stats.
         An input's sources name the datum, dataset version or model version it came from,
         or the wildcard or parameter template its URLs were expanded from.
         The same ID means the same data, but two versions can hold the same files:
@@ -534,11 +594,11 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         if baseline == "previous":
             # the baseline depends on the candidate, so they're fetched one after the other
             candidate_id = await fetch_execution_id(api, candidate, project_id, creator=creator)
-            candidate_detail, candidate_stream = await fetch_compared_execution(
+            candidate_detail, candidate_stream, candidate_stats = await fetch_compared_execution(
                 api, candidate_id, side="candidate", reference=candidate
             )
             baseline_id = await fetch_previous_execution_id(api, candidate_detail, creator=creator)
-            baseline_detail, baseline_stream = await fetch_compared_execution(
+            baseline_detail, baseline_stream, baseline_stats = await fetch_compared_execution(
                 api, baseline_id, side="baseline", reference=baseline
             )
         else:
@@ -546,7 +606,10 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
                 fetch_execution_id(api, baseline, project_id, creator=creator),
                 fetch_execution_id(api, candidate, project_id, creator=creator),
             )
-            (baseline_detail, baseline_stream), (candidate_detail, candidate_stream) = await asyncio.gather(
+            (
+                (baseline_detail, baseline_stream, baseline_stats),
+                (candidate_detail, candidate_stream, candidate_stats),
+            ) = await asyncio.gather(
                 fetch_compared_execution(api, baseline_id, side="baseline", reference=baseline),
                 fetch_compared_execution(api, candidate_id, side="candidate", reference=candidate),
             )
@@ -561,6 +624,7 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
                 "execution": summarize_execution(baseline_detail),
                 "what_ran": describe_what_ran(baseline_detail),
                 "price_usd": baseline_detail["price"],
+                "peak_usage": describe_usage(baseline_stats),
                 "metrics": baseline_metrics,
                 "metrics_left_out": baseline_metrics_left_out,
                 "metrics_omitted": baseline_metrics_omitted,
@@ -569,6 +633,7 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
                 "execution": summarize_execution(candidate_detail),
                 "what_ran": describe_what_ran(candidate_detail),
                 "price_usd": candidate_detail["price"],
+                "peak_usage": describe_usage(candidate_stats),
                 "metrics": candidate_metrics,
                 "metrics_left_out": candidate_metrics_left_out,
                 "metrics_omitted": candidate_metrics_omitted,
