@@ -200,8 +200,10 @@ async def test_get_execution_inputs(server: ASGIServer, valohai_api: respx.MockR
     ]
     project = EXECUTION["project"]
     valohai_api.get(f"executions/{project}:4/", params=DETAIL_PARAMS).respond(json={"inputs": inputs})
-    producer = {"id": BOB_EXECUTION_ID, "counter": 3, "step": "preprocess", "status": "complete"}
-    produced = valohai_api.get(f"data/{DATUM_ID}/").respond(json={"output_execution": {**producer, "url": signed}})
+    producer = {"id": BOB_EXECUTION_ID, "step": "preprocess", "status": "complete"}
+    produced = valohai_api.get(f"data/{DATUM_ID}/").respond(
+        json={"output_execution": {**producer, "counter": 3, "url": signed}}
+    )
     uploaded = valohai_api.get(f"data/{uploaded_id}/").respond(json={"output_execution": None})
 
     async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:

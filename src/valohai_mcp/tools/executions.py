@@ -66,7 +66,6 @@ class ExecutionFilters(TypedDict, total=False):
 
 class InputProducer(TypedDict):
     id: str
-    counter: int
     step: str
     status: str
 
@@ -462,7 +461,6 @@ async def fetch_input_producer(api: ValohaiAPI, datum_id: str) -> InputProducer 
         return None
     return {
         "id": producer["id"],
-        "counter": producer["counter"],
         "step": truncate(producer["step"], MAX_INPUT_LABEL_LENGTH),
         "status": producer["status"],
     }
