@@ -536,6 +536,34 @@ def summarize_metrics(
     return metrics, left_out, omitted
 
 
+async def fetch_execution_inputs(api: ValohaiAPI, execution_id: str) -> ExecutionInputs:
+    detail = await api.get(f"executions/{execution_id}/", {"include": "input_sources"})
+    inputs = detail["inputs"]
+    groups = []
+    remaining = MAX_INPUT_SOURCES
+    for item in inputs[:MAX_INPUT_GROUPS]:
+        sources = item["sources"][:remaining]
+        groups.append((item, sources))
+        remaining -= len(sources)
+
+    datum_ids = dict.fromkeys(
+        s["datum_id"] for _, sources in groups for s in sources if s.get("datum_id") is not None
+    )
+    fetched = await asyncio.gather(*(fetch_datum_source(api, datum_id) for datum_id in datum_ids))
+    datums = dict(zip(datum_ids, fetched, strict=True))
+    return {
+        "inputs": [
+            {
+                "name": truncate(item["name"], MAX_INPUT_NAME_LENGTH),
+                "sources": [summarize_input_source(source, datums) for source in sources],
+                "sources_omitted": len(item["sources"]) - len(sources),
+            }
+            for item, sources in groups
+        ],
+        "inputs_omitted": len(inputs) - len(groups),
+    }
+
+
 async def fetch_failure_details(api: ValohaiAPI, execution_id: str) -> FailureDetails:
     detail, status_events, alerts, stats, events = await asyncio.gather(
         api.get(f"executions/{execution_id}/", {"include": "input_sources"}),
@@ -640,31 +668,7 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         """
         api = get_request_api(settings)
         execution_id = api_execution_id(execution, project_id)
-        detail = await api.get(f"executions/{execution_id}/", {"include": "input_sources"})
-        inputs = detail["inputs"]
-        groups = []
-        remaining = MAX_INPUT_SOURCES
-        for item in inputs[:MAX_INPUT_GROUPS]:
-            sources = item["sources"][:remaining]
-            groups.append((item, sources))
-            remaining -= len(sources)
-
-        datum_ids = dict.fromkeys(
-            s["datum_id"] for _, sources in groups for s in sources if s.get("datum_id") is not None
-        )
-        fetched = await asyncio.gather(*(fetch_datum_source(api, datum_id) for datum_id in datum_ids))
-        datums = dict(zip(datum_ids, fetched, strict=True))
-        return {
-            "inputs": [
-                {
-                    "name": truncate(item["name"], MAX_INPUT_NAME_LENGTH),
-                    "sources": [summarize_input_source(source, datums) for source in sources],
-                    "sources_omitted": len(item["sources"]) - len(sources),
-                }
-                for item, sources in groups
-            ],
-            "inputs_omitted": len(inputs) - len(groups),
-        }
+        return await fetch_execution_inputs(api, execution_id)
 
     @mcp.tool
     async def get_execution_failure_details(
