@@ -27,7 +27,7 @@ EXECUTION_SEARCH_MAX_PAGES = 3
 MAX_METRICS = 200
 MAX_INPUT_GROUPS = 20
 MAX_INPUT_SOURCES = 20
-MAX_INPUT_LABEL_LENGTH = 200
+MAX_INPUT_NAME_LENGTH = 200
 URI_SCHEME = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]{0,31}):")
 
 # the API's status filter values; "incomplete" covers created, queued, started and stopping
@@ -528,7 +528,7 @@ async def fetch_datum_source(api: ValohaiAPI, datum_id: str) -> DatumSource:
             "id": producer["id"],
             "project": producer["project"],
             "counter": producer["counter"],
-            "step": truncate(producer["step"], MAX_INPUT_LABEL_LENGTH),
+            "step": producer["step"],
             "status": producer["status"],
         }
     return source
@@ -715,7 +715,7 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         return {
             "inputs": [
                 {
-                    "name": truncate(item["name"], MAX_INPUT_LABEL_LENGTH),
+                    "name": truncate(item["name"], MAX_INPUT_NAME_LENGTH),
                     "sources": [summarize_input_source(source, datums) for source in sources],
                     "sources_omitted": len(item["sources"]) - len(sources),
                 }
