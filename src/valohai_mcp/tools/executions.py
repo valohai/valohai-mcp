@@ -682,8 +682,13 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
     async def get_execution_inputs(execution: str, project_id: str | None = None) -> ExecutionInputs:
         """List one execution's input datums and their producers. For downstream consumers, use find_executions_by_input.
 
-        Give an execution ID, URL, or counter with project_id. Returns up to 20 named inputs and 20 sources total.
-        Datums without a recorded producer have producer=null; other sources show only their URI scheme.
+        Returns up to 20 named inputs and 20 sources total. Missing or inaccessible datums have available=false.
+        An available datum with producer=null has no recorded producer. Other sources show only their URI scheme,
+        not dataset or model versions.
+
+        Args:
+            execution: The execution's ID, URL or counter (#57 or 57).
+            project_id: The project's ID (UUID), required for a counter.
         """
         api = get_request_api(settings)
         execution_id = api_execution_id(execution, project_id)
