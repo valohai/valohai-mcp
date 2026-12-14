@@ -204,10 +204,14 @@ async def test_get_execution_inputs(server: ASGIServer, valohai_api: respx.MockR
     ]
     project = EXECUTION["project"]
     valohai_api.get(f"executions/{project}:4/", params=DETAIL_PARAMS).respond(json={"inputs": inputs})
-    producer = {"id": BOB_EXECUTION_ID, "step": "preprocess", "status": "complete"}
-    produced = valohai_api.get(f"data/{DATUM_ID}/").respond(
-        json={"output_execution": {**producer, "counter": 3, "url": signed}}
-    )
+    producer = {
+        "id": BOB_EXECUTION_ID,
+        "project": "01a1c501-0000-7000-8000-000000000001",
+        "counter": 3,
+        "step": "preprocess",
+        "status": "complete",
+    }
+    produced = valohai_api.get(f"data/{DATUM_ID}/").respond(json={"output_execution": {**producer, "url": signed}})
     valohai_api.get(f"data/{missing_id}/").respond(404)
     valohai_api.get(f"data/{denied_id}/").respond(403, json={"code": "permission_denied"})
     uploaded = valohai_api.get(f"data/{uploaded_id}/").respond(json={"output_execution": None})

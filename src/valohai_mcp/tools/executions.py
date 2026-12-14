@@ -32,14 +32,17 @@ URI_SCHEME = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]{0,31}):")
 ExecutionStatus = Literal["created", "queued", "started", "stopping", "stopped", "error", "complete", "incomplete"]
 
 
-class ExecutionSummary(TypedDict):
+class ExecutionReference(TypedDict):
     id: str
     counter: int
-    title: str
     step: str
     status: str
+    project: str  # Project ID for input producers and list results, name for execution details
+
+
+class ExecutionSummary(ExecutionReference):
+    title: str
     status_detail: str | None
-    project: str  # The project's name, or its ID where the API gives no name
     creator: str
     created: str
     ended: str | None
@@ -64,16 +67,10 @@ class ExecutionFilters(TypedDict, total=False):
     tags: list[str] | None
 
 
-class InputProducer(TypedDict):
-    id: str
-    step: str
-    status: str
-
-
 class DatumSource(TypedDict):
     datum: str
     available: bool
-    producer: InputProducer | None
+    producer: ExecutionReference | None
 
 
 class OtherSource(TypedDict):
@@ -469,6 +466,8 @@ async def fetch_datum_source(api: ValohaiAPI, datum_id: str) -> DatumSource:
     if producer is not None:  # An uploaded datum, for example, has no producing execution.
         source["producer"] = {
             "id": producer["id"],
+            "project": producer["project"],
+            "counter": producer["counter"],
             "step": truncate(producer["step"], MAX_INPUT_LABEL_LENGTH),
             "status": producer["status"],
         }
