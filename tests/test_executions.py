@@ -179,7 +179,9 @@ async def test_find_executions_by_input(server: ASGIServer, valohai_api: respx.M
 
 async def test_get_execution_inputs(server: ASGIServer, valohai_api: respx.MockRouter, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(executions, "MAX_INPUT_GROUPS", 2)
-    monkeypatch.setattr(executions, "MAX_INPUT_SOURCES", 7)
+    monkeypatch.setattr(executions, "MAX_INPUT_SOURCES", 9)
+    dataset_version_id = "01a25027-f6fb-d094-3ba2-5cc38e1c1967"
+    model_version_id = "01a25027-f6fb-d094-3ba2-5cc38e1c1968"
     missing_id = "01a25027-f6fb-d094-3ba2-5cc38e1c1965"
     denied_id = "01a25027-f6fb-d094-3ba2-5cc38e1c1966"
     uploaded_id = "01a25027-f6fb-d094-3ba2-5cc38e1c1963"
@@ -195,6 +197,13 @@ async def test_get_execution_inputs(server: ASGIServer, valohai_api: respx.MockR
                 {"datum_id": uploaded_id},
                 {"datum_id": missing_id},
                 {"datum_id": denied_id},
+                {"uri": "dataset://images/v1", "dataset_version_id": dataset_version_id, "urls": [signed]},
+                {
+                    "uri": "model://classifier/latest",
+                    "model_version_id": model_version_id,
+                    "dataset_version_id": dataset_version_id,
+                    "urls": [f"datum://{DATUM_ID}"],
+                },
                 {"uri": signed},
                 {"query": {"label": "validation"}, "urls": [signed]},
                 omitted,
@@ -230,6 +239,12 @@ async def test_get_execution_inputs(server: ASGIServer, valohai_api: respx.MockR
                     {"datum": f"datum://{uploaded_id}", "producer": None, "available": True},
                     {"datum": f"datum://{missing_id}", "producer": None, "available": False},
                     {"datum": f"datum://{denied_id}", "producer": None, "available": False},
+                    {"scheme": "dataset", "dataset_version_id": dataset_version_id},
+                    {
+                        "scheme": "model",
+                        "model_version_id": model_version_id,
+                        "dataset_version_id": dataset_version_id,
+                    },
                     {"scheme": "https"},
                     {"scheme": None},
                 ],
