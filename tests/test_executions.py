@@ -1,3 +1,4 @@
+from http import HTTPStatus
 from unittest import mock
 
 import httpx
@@ -192,6 +193,29 @@ async def test_latest_failure_details(server: ASGIServer, valohai_api: respx.Moc
         },
     )
     valohai_api.get(f"executions/{EXECUTION_ID}/alerts/").respond(json=[])
+    valohai_api.get(f"executions/{EXECUTION_ID}/stats/").respond(
+        json={
+            "stats": {
+                "time": 1795091984.837083,
+                "version": 2,
+                "peak": {
+                    "time": 1795091984.837083,
+                    "cpu_usage": 0.0,
+                    "num_cpus": 1,
+                    # some VM dispatch runs report 0 for both memory used and its total
+                    "memory_usage_kb": 0,
+                    "memory_total_kb": 0,
+                    # without GPUs, the GPU fields are null
+                    "gpu_usage": None,
+                    "num_gpus": None,
+                    "gpu_memory_usage_kb": None,
+                    "gpu_memory_total_kb": None,
+                    "network_rx_kb": 0,
+                    "network_tx_kb": 0,
+                },
+            },
+        },
+    )
     valohai_api.get(f"executions/{EXECUTION_ID}/events/").respond(
         json={
             "total": 300,
@@ -253,6 +277,12 @@ async def test_latest_failure_details(server: ASGIServer, valohai_api: respx.Moc
                 },
             ],
         },
+        "peak_usage": {
+            "cpu_cores": {"peak": 0.0, "total": 1.0},
+            "memory_mib": None,
+            "gpus": None,
+            "gpu_memory_mib": None,
+        },
         "alerts": [],
         "status_log": ["2026-11-10T08:18:26.032000 [status] container finished with return code 1"],
         "log_tail": {
@@ -274,6 +304,7 @@ async def test_failure_details_by_url(server: ASGIServer, valohai_api: respx.Moc
     valohai_api.get(f"executions/{EXECUTION_ID}/", params=DETAIL_PARAMS).respond(json=EXECUTION_DETAIL)
     valohai_api.get(f"executions/{EXECUTION_ID}/status-events/").respond(json={"total": 0, "status_events": []})
     valohai_api.get(f"executions/{EXECUTION_ID}/alerts/").respond(json=[])
+    valohai_api.get(f"executions/{EXECUTION_ID}/stats/").respond(HTTPStatus.NO_CONTENT)
     valohai_api.get(f"executions/{EXECUTION_ID}/events/").respond(
         json={"total": 0, "limit": 150, "truncated": False, "events": []},
     )
@@ -292,6 +323,7 @@ async def test_failure_details_by_counter(server: ASGIServer, valohai_api: respx
     valohai_api.get(f"executions/{execution}/", params=DETAIL_PARAMS).respond(json=EXECUTION_DETAIL)
     valohai_api.get(f"executions/{execution}/status-events/").respond(json={"total": 0, "status_events": []})
     valohai_api.get(f"executions/{execution}/alerts/").respond(json=[])
+    valohai_api.get(f"executions/{execution}/stats/").respond(HTTPStatus.NO_CONTENT)
     valohai_api.get(f"executions/{execution}/events/").respond(
         json={"total": 0, "limit": 150, "truncated": False, "events": []},
     )
@@ -338,15 +370,21 @@ def mock_detail(
     *,
     path_id: str | None = None,
     metadata: list[dict] | None = None,
+    stats: dict | None = None,
     **fields,
 ) -> None:
     """
     Mock the detail of `execution` (a list entry), at its ID or at `path_id`, with `fields` changed,
-    and its metadata stream (empty by default).
+    its metadata stream (empty by default) and its stats (none recorded by default).
     """
     detail = {**EXECUTION_DETAIL, "id": execution["id"], "counter": execution["counter"], **fields}
     valohai_api.get(f"executions/{path_id or execution['id']}/", params=DETAIL_PARAMS).respond(json=detail)
     valohai_api.get(f"executions/{path_id or execution['id']}/metadata/").respond(json=metadata or [])
+    stats_route = valohai_api.get(f"executions/{path_id or execution['id']}/stats/")
+    if stats is None:
+        stats_route.respond(HTTPStatus.NO_CONTENT)
+    else:
+        stats_route.respond(json=stats)
 
 
 def mock_list(valohai_api: respx.MockRouter, *executions: dict) -> respx.Route:
@@ -392,6 +430,124 @@ async def test_compare_price(server: ASGIServer, valohai_api: respx.MockRouter):
 
     assert result.structured_content["baseline"]["price_usd"] == pytest.approx(0.42)
     assert result.structured_content["candidate"]["price_usd"] == pytest.approx(1.5)
+
+
+async def test_compare_peak_usage(server: ASGIServer, valohai_api: respx.MockRouter):
+    """
+    Each side includes its peak use of CPU, memory and GPU against what it had,
+    in cores, MiB and GPUs; none when Valohai recorded no stats.
+    """
+    baseline_stats = {
+        "stats": {
+            "time": 1795154861.7600946,
+            "version": 2,
+            "peak": {
+                "time": 1795154861.7600946,
+                "cpu_usage": 4.5077210230817215,
+                "num_cpus": 16,
+                "memory_usage_kb": 1027180,
+                "memory_total_kb": 64851420,
+                "gpu_usage": 0.91,
+                "num_gpus": 1,
+                "gpu_memory_usage_kb": 1686528,
+                "gpu_memory_total_kb": 15728640,
+                "network_rx_kb": 969135,
+                "network_tx_kb": 3035,
+            },
+        },
+    }
+    mock_detail(valohai_api, BASELINE, stats=baseline_stats)
+    mock_detail(valohai_api, CANDIDATE)
+
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        result = await client.call_tool("compare_executions", {"baseline": BASELINE_ID, "candidate": CANDIDATE_ID})
+
+    comparison = result.structured_content
+    assert {side: comparison[side]["peak_usage"] for side in ("baseline", "candidate")} == {
+        "baseline": {
+            "cpu_cores": {"peak": 4.51, "total": 16.0},
+            "memory_mib": {"peak": 1003.1, "total": 63331.5},
+            "gpus": {"peak": 0.91, "total": 1.0},
+            "gpu_memory_mib": {"peak": 1647.0, "total": 15360.0},
+        },
+        "candidate": None,
+    }
+
+
+async def test_compare_peak_usage_from_version_1_stats(server: ASGIServer, valohai_api: respx.MockRouter):
+    """
+    Version 1 stats derive the CPU total from the peak CPU use, so the total is unknown; the peak stays.
+    Their GPU use is an average over an unknown number of GPUs, so it's left out.
+    """
+    baseline_stats = {
+        "stats": {
+            "time": 1796998797.5551658,
+            "version": 1,
+            "peak": {
+                "time": 1796998797.5551658,
+                "cpu_usage": 2.178506407633588,
+                "num_cpus": 2,
+                "memory_usage_kb": 795964,
+                "memory_total_kb": 7520708,
+                "gpu_usage": 0.0,
+                "num_gpus": None,
+                "gpu_memory_usage_kb": 0,
+                "gpu_memory_total_kb": 0,
+                "network_rx_kb": None,
+                "network_tx_kb": None,
+            },
+        },
+    }
+    mock_detail(valohai_api, BASELINE, stats=baseline_stats)
+    mock_detail(valohai_api, CANDIDATE)
+
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        result = await client.call_tool("compare_executions", {"baseline": BASELINE_ID, "candidate": CANDIDATE_ID})
+
+    assert result.structured_content["baseline"]["peak_usage"] == {
+        "cpu_cores": {"peak": 2.18, "total": None},
+        "memory_mib": {"peak": 777.3, "total": 7344.4},
+        "gpus": None,
+        "gpu_memory_mib": None,
+    }
+
+
+async def test_compare_peak_usage_with_several_gpus(server: ASGIServer, valohai_api: respx.MockRouter):
+    """
+    With more than one GPU, GPU use is left out, since its units depend on what collected the stats;
+    GPU memory, summed over the GPUs, stays.
+    """
+    baseline_stats = {
+        "stats": {
+            "time": 1794485425.8532956,
+            "version": 2,
+            "peak": {
+                "time": 1794485425.8532956,
+                "cpu_usage": 0.00005292282088620762,
+                "num_cpus": 48,
+                "memory_usage_kb": 1840,
+                "memory_total_kb": 195485552,
+                "gpu_usage": 0.0,
+                "num_gpus": 4,
+                "gpu_memory_usage_kb": 0,
+                "gpu_memory_total_kb": 62914560,
+                "network_rx_kb": 1,
+                "network_tx_kb": 0,
+            },
+        },
+    }
+    mock_detail(valohai_api, BASELINE, stats=baseline_stats)
+    mock_detail(valohai_api, CANDIDATE)
+
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        result = await client.call_tool("compare_executions", {"baseline": BASELINE_ID, "candidate": CANDIDATE_ID})
+
+    assert result.structured_content["baseline"]["peak_usage"] == {
+        "cpu_cores": {"peak": 0.0, "total": 48.0},
+        "memory_mib": {"peak": 1.8, "total": 190903.9},
+        "gpus": None,
+        "gpu_memory_mib": {"peak": 0.0, "total": 61440.0},
+    }
 
 
 async def test_compare_commit_links(server: ASGIServer, valohai_api: respx.MockRouter):
@@ -763,6 +919,7 @@ async def test_compare_execution_not_found(server: ASGIServer, valohai_api: resp
     not_found = {"message": "Not found.", "code": "not_found"}
     valohai_api.get(f"executions/{path_id}/").respond(404, json=not_found)
     valohai_api.get(f"executions/{path_id}/metadata/").respond(404, json=not_found)
+    valohai_api.get(f"executions/{path_id}/stats/").respond(HTTPStatus.NOT_FOUND, json=not_found)
     arguments = {"baseline": BASELINE_ID, "candidate": "#57", "project_id": EXECUTION["project"]}
 
     async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
