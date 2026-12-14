@@ -179,7 +179,9 @@ async def test_find_executions_by_input(server: ASGIServer, valohai_api: respx.M
 
 async def test_get_execution_inputs(server: ASGIServer, valohai_api: respx.MockRouter, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(executions, "MAX_INPUT_GROUPS", 2)
-    monkeypatch.setattr(executions, "MAX_INPUT_SOURCES", 5)
+    monkeypatch.setattr(executions, "MAX_INPUT_SOURCES", 7)
+    missing_id = "01a25027-f6fb-d094-3ba2-5cc38e1c1965"
+    denied_id = "01a25027-f6fb-d094-3ba2-5cc38e1c1966"
     uploaded_id = "01a25027-f6fb-d094-3ba2-5cc38e1c1963"
     signed = "https://storage.example/file?sig=private"
     source = {"datum_id": DATUM_ID, "uri": f"datum://{DATUM_ID}", "urls": [signed]}
@@ -191,6 +193,8 @@ async def test_get_execution_inputs(server: ASGIServer, valohai_api: respx.MockR
             "sources": [
                 source,
                 {"datum_id": uploaded_id},
+                {"datum_id": missing_id},
+                {"datum_id": denied_id},
                 {"uri": signed},
                 {"query": {"label": "validation"}, "urls": [signed]},
                 omitted,
@@ -204,12 +208,14 @@ async def test_get_execution_inputs(server: ASGIServer, valohai_api: respx.MockR
     produced = valohai_api.get(f"data/{DATUM_ID}/").respond(
         json={"output_execution": {**producer, "counter": 3, "url": signed}}
     )
+    valohai_api.get(f"data/{missing_id}/").respond(404)
+    valohai_api.get(f"data/{denied_id}/").respond(403, json={"code": "permission_denied"})
     uploaded = valohai_api.get(f"data/{uploaded_id}/").respond(json={"output_execution": None})
 
     async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
         result = await client.call_tool("get_execution_inputs", {"execution": "#4", "project_id": project})
 
-    datum = {"datum": f"datum://{DATUM_ID}", "producer": producer}
+    datum = {"datum": f"datum://{DATUM_ID}", "producer": producer, "available": True}
     assert result.structured_content == {
         "inputs": [
             {"name": "train", "sources": [datum], "sources_omitted": 0},
@@ -217,7 +223,9 @@ async def test_get_execution_inputs(server: ASGIServer, valohai_api: respx.MockR
                 "name": "validation",
                 "sources": [
                     datum,
-                    {"datum": f"datum://{uploaded_id}", "producer": None},
+                    {"datum": f"datum://{uploaded_id}", "producer": None, "available": True},
+                    {"datum": f"datum://{missing_id}", "producer": None, "available": False},
+                    {"datum": f"datum://{denied_id}", "producer": None, "available": False},
                     {"scheme": "https"},
                     {"scheme": None},
                 ],
@@ -227,6 +235,17 @@ async def test_get_execution_inputs(server: ASGIServer, valohai_api: respx.MockR
         "inputs_omitted": 1,
     }
     assert produced.call_count == uploaded.call_count == 1
+
+
+@pytest.mark.parametrize(("status", "code"), [(403, "authentication_failed"), (500, "internal_server_error")])
+async def test_input_lookup_error(server: ASGIServer, valohai_api: respx.MockRouter, status: int, code: str):
+    inputs = [{"name": "train", "sources": [{"datum_id": DATUM_ID}]}]
+    valohai_api.get(f"executions/{EXECUTION_ID}/", params=DETAIL_PARAMS).respond(json={"inputs": inputs})
+    valohai_api.get(f"data/{DATUM_ID}/").respond(status, json={"code": code})
+
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        with pytest.raises(ToolError, match=f"GET data/{DATUM_ID}/ failed with HTTP {status}"):
+            await client.call_tool("get_execution_inputs", {"execution": EXECUTION_ID})
 
 
 async def test_latest_failure_details(server: ASGIServer, valohai_api: respx.MockRouter):
