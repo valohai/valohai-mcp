@@ -2,7 +2,7 @@ import asyncio
 import re
 from dataclasses import dataclass
 from http import HTTPStatus
-from typing import Literal, NotRequired, TypedDict
+from typing import Literal, NamedTuple, NotRequired, TypedDict
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -27,6 +27,7 @@ MAX_INPUT_GROUPS = 20
 MAX_INPUT_SOURCES = 20
 MAX_INPUT_NAME_LENGTH = 200
 URI_SCHEME = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]{0,31}):")
+DATUM_URI = re.compile(r"datum://([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})")
 
 # the API's status filter values; "incomplete" covers created, queued, started and stopping
 ExecutionStatus = Literal["created", "queued", "started", "stopping", "stopped", "error", "complete", "incomplete"]
@@ -79,9 +80,17 @@ class OtherSource(TypedDict):
     model_version_id: NotRequired[str]
 
 
+class DatasetVersionSource(TypedDict):
+    scheme: Literal["dataset"]
+    dataset_version_id: str
+    dataset_version: str
+    datums: list[DatumSource]
+    datums_omitted: int
+
+
 class ExecutionInput(TypedDict):
     name: str
-    sources: list[DatumSource | OtherSource]
+    sources: list[DatumSource | DatasetVersionSource | OtherSource]
     sources_omitted: int
 
 
@@ -476,7 +485,36 @@ async def fetch_datum_source(api: ValohaiAPI, datum_id: str) -> DatumSource:
     return source
 
 
-def summarize_input_source(source: JSONObject, datums: dict[str, DatumSource]) -> DatumSource | OtherSource:
+class DatasetExpansion(NamedTuple):
+    version_id: str
+    datum_ids: list[str]
+    omitted: int
+
+
+def expand_dataset_source(source: JSONObject, limit: int) -> DatasetExpansion:
+    datum_ids = []
+    omitted = 0
+    for url in source.get("urls") or []:
+        if not isinstance(url, str) or not (match := DATUM_URI.fullmatch(url)):
+            continue
+        if len(datum_ids) < limit:
+            datum_ids.append(match[1].lower())
+        else:
+            omitted += 1
+    return DatasetExpansion(source["dataset_version_id"], datum_ids, omitted)
+
+
+def summarize_input_source(
+    source: JSONObject | DatasetExpansion, versions: dict[str, str], datums: dict[str, DatumSource]
+) -> DatumSource | DatasetVersionSource | OtherSource:
+    if isinstance(source, DatasetExpansion):
+        return {
+            "scheme": "dataset",
+            "dataset_version_id": source.version_id,
+            "dataset_version": versions[source.version_id],
+            "datums": [datums[datum_id] for datum_id in source.datum_ids],
+            "datums_omitted": source.omitted,
+        }
     if (datum_id := source.get("datum_id")) is not None:
         return datums[datum_id]
     scheme = URI_SCHEME.match(source.get("uri") or "")
@@ -534,6 +572,56 @@ def summarize_metrics(
     left_out = len(final_values) - len(numeric_final_values)
     omitted = len(numeric_final_values) - len(capped_final_values)
     return metrics, left_out, omitted
+
+
+async def fetch_execution_inputs(api: ValohaiAPI, execution_id: str) -> ExecutionInputs:
+    detail = await api.get(f"executions/{execution_id}/", {"include": "input_sources"})
+    inputs = detail["inputs"]
+    groups = []
+    remaining = MAX_INPUT_SOURCES
+    for item in inputs[:MAX_INPUT_GROUPS]:
+        sources = item["sources"][:remaining]
+        groups.append((item, sources))
+        remaining -= len(sources)
+
+    # Reserve a slot for each direct occurrence before expanding datasets in input order.
+    datum_ids = [s["datum_id"] for _, sources in groups for s in sources if s.get("datum_id") is not None]
+    version_ids = set()
+    for _, sources in groups:
+        for index, source in enumerate(sources):
+            if source.get("dataset_version_id") is not None and source.get("model_version_id") is None:
+                expansion = expand_dataset_source(source, MAX_INPUT_SOURCES - len(datum_ids))
+                sources[index] = expansion
+                version_ids.add(expansion.version_id)
+                datum_ids.extend(expansion.datum_ids)
+
+    versions: dict[str, str] = {}
+    datums: dict[str, DatumSource] = {}
+
+    async def fetch_version(version_id: str) -> None:
+        version = await api.get(f"dataset-versions/{version_id}/")
+        dataset_name = truncate(version["dataset"]["name"], MAX_INPUT_NAME_LENGTH)
+        version_name = truncate(version["name"], MAX_INPUT_NAME_LENGTH)
+        versions[version_id] = f"dataset://{dataset_name}/{version_name}"
+
+    async def fetch_datum(datum_id: str) -> None:
+        datums[datum_id] = await fetch_datum_source(api, datum_id)
+
+    await asyncio.gather(
+        *(fetch_version(version_id) for version_id in version_ids),
+        *(fetch_datum(datum_id) for datum_id in set(datum_ids)),
+    )
+    return {
+        "inputs": [
+            {
+                "name": truncate(item["name"], MAX_INPUT_NAME_LENGTH),
+                "sources": [summarize_input_source(source, versions, datums) for source in sources],
+                "sources_omitted": len(item["sources"]) - len(sources),
+            }
+            for item, sources in groups
+        ],
+        "inputs_omitted": len(inputs) - len(groups),
+    }
 
 
 async def fetch_failure_details(api: ValohaiAPI, execution_id: str) -> FailureDetails:
@@ -628,11 +716,14 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
 
     @mcp.tool
     async def get_execution_inputs(execution: str, project_id: str | None = None) -> ExecutionInputs:
-        """List one execution's input datums and their producers. For downstream consumers, use find_executions_by_input.
+        """Trace one execution's inputs upstream. For downstream consumers, use find_executions_by_input.
 
-        Returns up to 20 named inputs and 20 sources total. Missing or inaccessible datums have available=false.
-        An available datum with producer=null has no recorded producer. Other sources show their URI scheme
-        and any dataset and model version IDs.
+        Returns up to 20 inputs, 20 sources and 20 datums total. Direct datums take priority. Datasets show
+        the recorded version ID and URI, resolved datums and how many were omitted. Other sources show their
+        URI scheme and any dataset and model version IDs.
+
+        Missing or inaccessible datums have available=false. An available datum with producer=null has no
+        recorded producer. Pass a producer's ID to continue upstream.
 
         Args:
             execution: The execution's ID, URL or counter (#57 or 57).
@@ -640,31 +731,7 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         """
         api = get_request_api(settings)
         execution_id = api_execution_id(execution, project_id)
-        detail = await api.get(f"executions/{execution_id}/", {"include": "input_sources"})
-        inputs = detail["inputs"]
-        groups = []
-        remaining = MAX_INPUT_SOURCES
-        for item in inputs[:MAX_INPUT_GROUPS]:
-            sources = item["sources"][:remaining]
-            groups.append((item, sources))
-            remaining -= len(sources)
-
-        datum_ids = dict.fromkeys(
-            s["datum_id"] for _, sources in groups for s in sources if s.get("datum_id") is not None
-        )
-        fetched = await asyncio.gather(*(fetch_datum_source(api, datum_id) for datum_id in datum_ids))
-        datums = dict(zip(datum_ids, fetched, strict=True))
-        return {
-            "inputs": [
-                {
-                    "name": truncate(item["name"], MAX_INPUT_NAME_LENGTH),
-                    "sources": [summarize_input_source(source, datums) for source in sources],
-                    "sources_omitted": len(item["sources"]) - len(sources),
-                }
-                for item, sources in groups
-            ],
-            "inputs_omitted": len(inputs) - len(groups),
-        }
+        return await fetch_execution_inputs(api, execution_id)
 
     @mcp.tool
     async def get_execution_failure_details(
