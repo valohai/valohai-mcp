@@ -11,10 +11,13 @@ REQUEST_TIMEOUT_SECONDS = 30
 
 
 class ValohaiAPIError(ToolError):
-    def __init__(self, path: str, status_code: int, body: str, hint: str | None = None) -> None:
-        message = f"Valohai API request GET {path} failed with HTTP {status_code}: {body}"
-        super().__init__(f"{message}\n{hint}" if hint else message)
-        self.status_code = status_code
+    def __init__(self, path: str, resp: httpx.Response, auth_error_hint: str | None) -> None:
+        self.status_code = resp.status_code
+        self.authentication_failed = error_code(resp) == "authentication_failed"
+        message = f"Valohai API request GET {path} failed with HTTP {self.status_code}: {resp.text}"
+        if self.authentication_failed and auth_error_hint:
+            message += f"\n{auth_error_hint}"
+        super().__init__(message)
 
 
 @dataclass(frozen=True)
@@ -34,8 +37,7 @@ class ValohaiAPI:
                 headers={"Authorization": f"Token {self.token}"},
             )
         if resp.status_code != 200:
-            hint = self.auth_error_hint if error_code(resp) == "authentication_failed" else None
-            raise ValohaiAPIError(path, resp.status_code, resp.text, hint)
+            raise ValohaiAPIError(path, resp, self.auth_error_hint)
         return resp.json()
 
 

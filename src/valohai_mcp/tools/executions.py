@@ -72,6 +72,7 @@ class InputProducer(TypedDict):
 
 class DatumSource(TypedDict):
     datum: str
+    available: bool
     producer: InputProducer | None
 
 
@@ -454,21 +455,29 @@ def describe_inputs(inputs: list[JSONObject]) -> list[JSONObject]:
     ]
 
 
-async def fetch_input_producer(api: ValohaiAPI, datum_id: str) -> InputProducer | None:
-    datum = await api.get(f"data/{datum_id}/")
+async def fetch_datum_source(api: ValohaiAPI, datum_id: str) -> DatumSource:
+    uri = f"datum://{datum_id}"
+    try:
+        datum = await api.get(f"data/{datum_id}/")
+    except ValohaiAPIError as error:
+        if error.authentication_failed or error.status_code not in {HTTPStatus.NOT_FOUND, HTTPStatus.FORBIDDEN}:
+            raise
+        return {"datum": uri, "available": False, "producer": None}
+
     producer = datum["output_execution"]
-    if producer is None:  # An uploaded datum, for example, has no producing execution.
-        return None
-    return {
-        "id": producer["id"],
-        "step": truncate(producer["step"], MAX_INPUT_LABEL_LENGTH),
-        "status": producer["status"],
-    }
+    source: DatumSource = {"datum": uri, "available": True, "producer": None}
+    if producer is not None:  # An uploaded datum, for example, has no producing execution.
+        source["producer"] = {
+            "id": producer["id"],
+            "step": truncate(producer["step"], MAX_INPUT_LABEL_LENGTH),
+            "status": producer["status"],
+        }
+    return source
 
 
-def summarize_input_source(source: JSONObject, producers: dict[str, InputProducer | None]) -> DatumSource | OtherSource:
+def summarize_input_source(source: JSONObject, datums: dict[str, DatumSource]) -> DatumSource | OtherSource:
     if (datum_id := source.get("datum_id")) is not None:
-        return {"datum": f"datum://{datum_id}", "producer": producers[datum_id]}
+        return datums[datum_id]
     scheme = URI_SCHEME.match(source.get("uri") or "")
     return {"scheme": scheme[1].lower() if scheme else None}
 
@@ -632,13 +641,13 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         datum_ids = dict.fromkeys(
             s["datum_id"] for _, sources in groups for s in sources if s.get("datum_id") is not None
         )
-        fetched = await asyncio.gather(*(fetch_input_producer(api, datum_id) for datum_id in datum_ids))
-        producers = dict(zip(datum_ids, fetched, strict=True))
+        fetched = await asyncio.gather(*(fetch_datum_source(api, datum_id) for datum_id in datum_ids))
+        datums = dict(zip(datum_ids, fetched, strict=True))
         return {
             "inputs": [
                 {
                     "name": truncate(item["name"], MAX_INPUT_LABEL_LENGTH),
-                    "sources": [summarize_input_source(source, producers) for source in sources],
+                    "sources": [summarize_input_source(source, datums) for source in sources],
                     "sources_omitted": len(item["sources"]) - len(sources),
                 }
                 for item, sources in groups
