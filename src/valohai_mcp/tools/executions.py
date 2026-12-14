@@ -4,7 +4,7 @@ from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from http import HTTPStatus
-from typing import Literal, TypedDict
+from typing import Literal, NotRequired, TypedDict
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -77,6 +77,8 @@ class DatumSource(TypedDict):
 
 class OtherSource(TypedDict):
     scheme: str | None
+    dataset_version_id: NotRequired[str]
+    model_version_id: NotRequired[str]
 
 
 class ExecutionInput(TypedDict):
@@ -536,7 +538,12 @@ def summarize_input_source(source: JSONObject, datums: dict[str, DatumSource]) -
     if (datum_id := source.get("datum_id")) is not None:
         return datums[datum_id]
     scheme = URI_SCHEME.match(source.get("uri") or "")
-    return {"scheme": scheme[1].lower() if scheme else None}
+    summary: OtherSource = {"scheme": scheme[1].lower() if scheme else None}
+    if (dataset_version_id := source.get("dataset_version_id")) is not None:
+        summary["dataset_version_id"] = dataset_version_id
+    if (model_version_id := source.get("model_version_id")) is not None:
+        summary["model_version_id"] = model_version_id
+    return summary
 
 
 def is_plain_url(source: JSONObject) -> bool:
@@ -682,8 +689,8 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         """List one execution's input datums and their producers. For downstream consumers, use find_executions_by_input.
 
         Returns up to 20 named inputs and 20 sources total. Missing or inaccessible datums have available=false.
-        An available datum with producer=null has no recorded producer. Other sources show only their URI scheme,
-        not dataset or model versions.
+        An available datum with producer=null has no recorded producer. Other sources show their URI scheme
+        and any dataset and model version IDs.
 
         Args:
             execution: The execution's ID, URL or counter (#57 or 57).
