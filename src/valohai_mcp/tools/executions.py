@@ -1,4 +1,6 @@
 import asyncio
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from http import HTTPStatus
 from typing import Literal, TypedDict
@@ -346,23 +348,32 @@ class FetchedExecution:
     stats: JSONObject | None  # None when Valohai recorded no stats
 
 
+@contextmanager
+def report_execution_not_found(reference: str, side: str | None = None) -> Generator[None]:
+    """Turn a 404 for the execution given as `reference` (one side of a comparison, if `side`) into a ToolError."""
+    try:
+        yield
+    except ValohaiAPIError as error:
+        if error.status_code != HTTPStatus.NOT_FOUND:
+            raise
+        side_note = f" ({side})" if side is not None else ""
+        raise ToolError(
+            f"Execution \"{reference}\"{side_note} wasn't found, or you don't have access to it. "
+            "Check the ID, URL or counter, and project_id for a counter."
+        ) from error
+
+
 async def fetch_compared_execution(
     api: ValohaiAPI, execution_id: str, *, side: str, reference: str
 ) -> FetchedExecution:
     """The detail, metadata stream and stats of one side (`side`, given as `reference`) of a comparison."""
-    try:
+    # a 404 from metadata/ or stats/ can arrive before the detail's
+    with report_execution_not_found(reference, side):
         detail, metadata_stream, stats = await asyncio.gather(
             api.get(f"executions/{execution_id}/", {"include": "input_sources"}),
             api.get(f"executions/{execution_id}/metadata/"),
             fetch_stats(api, execution_id),
         )
-    except ValohaiAPIError as error:
-        if error.status_code != 404:
-            raise
-        raise ToolError(
-            f"Execution \"{reference}\" ({side}) wasn't found, or you don't have access to it. "
-            "Check the ID, URL or counter, and project_id for a counter."
-        ) from error
     return FetchedExecution(detail, metadata_stream, stats)
 
 
