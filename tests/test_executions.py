@@ -9,7 +9,7 @@ from fastmcp.utilities.tests import ASGIServer
 
 from tests.conftest import VALID_TOKEN
 from valohai_mcp.tools import executions
-from valohai_mcp.tools.executions import PREVIOUS_SEARCH_MAX_PAGES, PREVIOUS_SEARCH_PAGE_SIZE
+from valohai_mcp.tools.executions import EXECUTION_SEARCH_MAX_PAGES, EXECUTION_SEARCH_PAGE_SIZE
 
 EXECUTION_ID = "01a1c489-5007-5aec-d38e-8f0d2d843605"
 WEB_URL = f"https://valohai.test/p/alice/gpu-test/execution/{EXECUTION_ID}/"
@@ -793,9 +793,9 @@ async def test_compare_with_previous_on_a_later_page(server: ASGIServer, valohai
     pages_by_offset = {
         "0": [
             CANDIDATE,
-            *[train_large] * (PREVIOUS_SEARCH_PAGE_SIZE - 1)
+            *[train_large] * (EXECUTION_SEARCH_PAGE_SIZE - 1)
         ],
-        str(PREVIOUS_SEARCH_PAGE_SIZE): [BASELINE]
+        str(EXECUTION_SEARCH_PAGE_SIZE): [BASELINE]
     }  # fmt: skip
     list_route = valohai_api.get("executions/").mock(
         side_effect=lambda request: httpx.Response(
@@ -815,8 +815,8 @@ async def test_compare_with_previous_on_a_later_page(server: ASGIServer, valohai
 
 async def test_compare_with_previous_beyond_the_search_ceiling(server: ASGIServer, valohai_api: respx.MockRouter):
     """The search for `previous` stops after a few full pages, and says it stopped rather than found nothing."""
-    page_size = PREVIOUS_SEARCH_PAGE_SIZE
-    nr_of_executions_to_search = PREVIOUS_SEARCH_MAX_PAGES * page_size
+    page_size = EXECUTION_SEARCH_PAGE_SIZE
+    nr_of_executions_to_search = EXECUTION_SEARCH_MAX_PAGES * page_size
 
     train_large = {**EXECUTION, "id": "01a1c4b0-0000-7000-8000-000000000000", "step": "train-large"}
     first_page = [CANDIDATE, *[train_large] * (page_size - 1)]
@@ -840,7 +840,7 @@ async def test_compare_with_previous_beyond_the_search_ceiling(server: ASGIServe
         with pytest.raises(ToolError) as error:
             await client.call_tool("compare_executions", {"baseline": "previous", "candidate": CANDIDATE_ID})
 
-    assert list_route.call_count == PREVIOUS_SEARCH_MAX_PAGES, "the search stops at the ceiling"
+    assert list_route.call_count == EXECUTION_SEARCH_MAX_PAGES, "the search stops at the ceiling"
     assert str(nr_of_executions_to_search) in str(error.value), "the message says how many runs were searched"
 
 
