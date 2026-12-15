@@ -252,20 +252,33 @@ async def fetch_execution_id(
 ) -> str:
     """How the API addresses `reference`: "latest" (the newest execution), or any reference `api_execution_id` takes."""
     if reference == "latest":
-        latest = await fetch_executions(api, filters={"creator": creator, "project": project_id}, limit=1)
-        if not latest:
+        latest_id = await fetch_latest_execution_id(api, filters={"creator": creator, "project": project_id})
+        if latest_id is None:
             raise ToolError('No executions to use as "latest".')
-        return latest[0]["id"]
+        return latest_id
     return api_execution_id(reference, project_id)
+
+
+def find_with_step(executions: list[ExecutionSummary], step: str) -> str | None:
+    """The ID of the first execution in `executions` with exactly `step`, or None."""
+    return next((execution["id"] for execution in executions if execution["step"] == step), None)
+
+
+async def fetch_latest_execution_id(api: ValohaiAPI, *, filters: ExecutionFilters) -> str | None:
+    """The ID of the newest execution that matches `filters`, with its step matched exactly; None if none does."""
+    step = filters.get("step")
+    if step is None:
+        latest = await fetch_executions(api, filters=filters, limit=1)
+        return latest[0]["id"] if latest else None
+    # the API's step filter matches by prefix: train also finds train-large
+    executions = await fetch_executions(api, filters=filters, limit=MAX_LISTED_EXECUTIONS)
+    return find_with_step(executions, step)
 
 
 def find_previous(executions: list[ExecutionSummary], other: JSONObject) -> str | None:
     """The ID of the first execution in `executions` other than `other` with exactly its step, or None."""
     # the API's step filter matches by prefix, and ctime_before includes `other` itself
-    for execution in executions:
-        if execution["id"] != other["id"] and execution["step"] == other["step"]:
-            return execution["id"]
-    return None
+    return find_with_step([execution for execution in executions if execution["id"] != other["id"]], other["step"])
 
 
 async def fetch_previous_execution_id(api: ValohaiAPI, other: JSONObject, *, creator: int | None) -> str:
@@ -597,10 +610,9 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         api = get_request_api(settings)
         if execution is None:
             creator = await fetch_current_user_id(api)
-            latest = await fetch_executions(api, filters={"creator": creator, "status": "error"}, limit=1)
-            if not latest:
+            execution = await fetch_latest_execution_id(api, filters={"creator": creator, "status": "error"})
+            if execution is None:
                 raise ToolError("You have no failed executions.")
-            execution = latest[0]["id"]
         return await fetch_failure_details(api, api_execution_id(execution, project_id))
 
     @mcp.tool
