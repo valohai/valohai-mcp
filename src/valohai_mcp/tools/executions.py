@@ -628,7 +628,8 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
             execution = await fetch_latest_execution_id(api, filters={"creator": creator, "status": "error"})
             if execution is None:
                 raise ToolError("You have no failed executions.")
-        return await fetch_failure_details(api, api_execution_id(execution, project_id))
+        with report_execution_not_found(execution):
+            return await fetch_failure_details(api, api_execution_id(execution, project_id))
 
     @mcp.tool
     async def compare_executions(

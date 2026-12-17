@@ -357,6 +357,22 @@ async def test_failure_details_unknown_reference(server: ASGIServer, valohai_api
     assert all(form in message for form in ("ID", "URL", "counter")), "the message lists the accepted forms"
 
 
+async def test_failure_details_not_found(server: ASGIServer, valohai_api: respx.MockRouter):
+    """A missing or inaccessible execution is named by its reference; the API answers 404 for both."""
+    # from the local API, for each of the execution's addresses
+    not_found = {"message": "Not found.", "code": "not_found"}
+    for path in ("", "status-events/", "alerts/", "stats/", "events/"):
+        valohai_api.get(f"executions/{EXECUTION_ID}/{path}").respond(HTTPStatus.NOT_FOUND, json=not_found)
+
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        with pytest.raises(ToolError) as error:
+            await client.call_tool("get_execution_failure_details", {"execution": EXECUTION_ID})
+
+    message = str(error.value)
+    assert EXECUTION_ID in message, "the message names the reference"
+    assert "access" in message, "the message says the execution may exist but be inaccessible"
+
+
 BASELINE_ID = "01a1c4a2-2c8e-7b51-9d3f-0e6b2a7c4d10"
 CANDIDATE_ID = "01a1c4b7-91f0-7c2e-8a45-6d3e1f2b9c88"
 # as the executions list gives them
