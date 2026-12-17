@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from http import HTTPStatus
@@ -19,10 +19,10 @@ STATUS_LOG_LINES = 100
 MAX_LOG_LINE_LENGTH = 500
 MAX_ENVIRONMENT_DESCRIPTION_LENGTH = 200
 MAX_LISTED_EXECUTIONS = 50
-# runs fetched at a time when searching for "previous"; the API's step filter matches by prefix, so some may be
-# other steps
-PREVIOUS_SEARCH_PAGE_SIZE = 20
-PREVIOUS_SEARCH_MAX_PAGES = 3
+# runs fetched at a time when searching for an execution the API can't filter for exactly, such as one of an exact
+# step: the API's step filter matches by prefix
+EXECUTION_SEARCH_PAGE_SIZE = 20
+EXECUTION_SEARCH_MAX_PAGES = 3
 MAX_METRICS = 200
 
 # the API's status filter values; "incomplete" covers created, queued, started and stopping
@@ -259,9 +259,28 @@ async def fetch_execution_id(
     return api_execution_id(reference, project_id)
 
 
-def find_with_step(executions: list[ExecutionSummary], step: str) -> str | None:
-    """The ID of the first execution in `executions` with exactly `step`, or None."""
-    return next((execution["id"] for execution in executions if execution["step"] == step), None)
+@dataclass(frozen=True)
+class ExecutionSearch:
+    """What `find_execution` found, and how far it searched."""
+
+    execution_id: str | None  # None when nothing matched
+    exhausted: bool  # with no match, whether the executions ran out before the search limit
+    searched: int  # how many executions were read
+
+
+async def find_execution(
+    api: ValohaiAPI, *, filters: ExecutionFilters, matches: Callable[[ExecutionSummary], bool]
+) -> ExecutionSearch:
+    """The newest execution that matches `filters` and `matches`."""
+    searched = 0
+    for _ in range(EXECUTION_SEARCH_MAX_PAGES):
+        executions = await fetch_executions(api, filters=filters, limit=EXECUTION_SEARCH_PAGE_SIZE, offset=searched)
+        searched += len(executions)
+        if (found_id := next((execution["id"] for execution in executions if matches(execution)), None)) is not None:
+            return ExecutionSearch(found_id, exhausted=False, searched=searched)
+        if len(executions) < EXECUTION_SEARCH_PAGE_SIZE:  # no more executions
+            return ExecutionSearch(None, exhausted=True, searched=searched)
+    return ExecutionSearch(None, exhausted=False, searched=searched)
 
 
 async def fetch_latest_execution_id(api: ValohaiAPI, *, filters: ExecutionFilters) -> str | None:
@@ -271,14 +290,8 @@ async def fetch_latest_execution_id(api: ValohaiAPI, *, filters: ExecutionFilter
         latest = await fetch_executions(api, filters=filters, limit=1)
         return latest[0]["id"] if latest else None
     # the API's step filter matches by prefix: train also finds train-large
-    executions = await fetch_executions(api, filters=filters, limit=MAX_LISTED_EXECUTIONS)
-    return find_with_step(executions, step)
-
-
-def find_previous(executions: list[ExecutionSummary], other: JSONObject) -> str | None:
-    """The ID of the first execution in `executions` other than `other` with exactly its step, or None."""
-    # the API's step filter matches by prefix, and ctime_before includes `other` itself
-    return find_with_step([execution for execution in executions if execution["id"] != other["id"]], other["step"])
+    search = await find_execution(api, filters=filters, matches=lambda execution: execution["step"] == step)
+    return search.execution_id
 
 
 async def fetch_previous_execution_id(api: ValohaiAPI, other: JSONObject, *, creator: int | None) -> str:
@@ -289,19 +302,21 @@ async def fetch_previous_execution_id(api: ValohaiAPI, other: JSONObject, *, cre
         "step": other["step"],
         "ctime_before": other["ctime"],
     }
-    for page in range(PREVIOUS_SEARCH_MAX_PAGES):
-        offset = page * PREVIOUS_SEARCH_PAGE_SIZE
-        executions = await fetch_executions(api, filters=filters, limit=PREVIOUS_SEARCH_PAGE_SIZE, offset=offset)
-        if (previous_id := find_previous(executions, other)) is not None:
-            return previous_id
-        if len(executions) < PREVIOUS_SEARCH_PAGE_SIZE:  # no more executions
-            raise ToolError(
-                f"No earlier execution of step {other['step']} than #{other['counter']} in this project, so there "
-                "is nothing to compare it with. Give the baseline explicitly."
-            )
-    searched = PREVIOUS_SEARCH_MAX_PAGES * PREVIOUS_SEARCH_PAGE_SIZE
+    search = await find_execution(
+        api,
+        filters=filters,
+        # the API's step filter matches by prefix, and ctime_before includes `other` itself
+        matches=lambda execution: execution["id"] != other["id"] and execution["step"] == other["step"],
+    )
+    if search.execution_id is not None:
+        return search.execution_id
+    if search.exhausted:
+        raise ToolError(
+            f"No earlier execution of step {other['step']} than #{other['counter']} in this project, so there "
+            "is nothing to compare it with. Give the baseline explicitly."
+        )
     raise ToolError(
-        f"No execution of step {other['step']} found among the {searched} runs before #{other['counter']}. "
+        f"No execution of step {other['step']} found among the {search.searched} runs before #{other['counter']}. "
         f"Give the baseline execution explicitly."
     )
 
