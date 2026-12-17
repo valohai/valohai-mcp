@@ -8,11 +8,13 @@ from starlette.responses import PlainTextResponse
 from valohai_mcp import prompts
 from valohai_mcp.auth import create_auth_provider
 from valohai_mcp.settings import Settings
-from valohai_mcp.tools import context, executions
+from valohai_mcp.tools import context, executions, projects, runs
 
 INSTRUCTIONS = """
 Tools for the Valohai MLOps platform, acting as the signed-in Valohai user.
 Executions are runs of one step of a project's valohai.yaml.
+To run a step of the user's repository: find_project, list_steps, then start_execution (dry_run first, and confirm
+with the user), follow it with get_execution_status, and summarize get_execution_report once it has finished.
 """
 
 
@@ -22,6 +24,8 @@ def create_server(settings: Settings) -> FastMCP:
     mcp = FastMCP("Valohai", instructions=INSTRUCTIONS.strip(), auth=auth)
     context.register(mcp, settings=settings)
     executions.register(mcp, settings=settings)
+    projects.register(mcp, settings=settings)
+    runs.register(mcp, settings=settings)
     prompts.register(mcp)
 
     @mcp.custom_route("/health", methods=["GET"])

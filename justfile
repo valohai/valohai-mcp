@@ -20,6 +20,10 @@ dev-client scope="api:read":
 test *args:
     uv run --active pytest {{args}}
 
+# start, follow and report a real execution (needs VALOHAI_TEST_* variables: see tests/test_integration.py)
+test-integration *args:
+    uv run --active pytest tests/test_integration.py {{args}}
+
 # run the tests on each supported Python version
 test-all *args:
     uv run --isolated --python 3.14 pytest {{args}}

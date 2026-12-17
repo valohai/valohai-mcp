@@ -2,7 +2,6 @@ import asyncio
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from http import HTTPStatus
 from typing import Literal, TypedDict
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -322,19 +321,19 @@ async def fetch_previous_execution_id(api: ValohaiAPI, other: JSONObject, *, cre
 
 
 async def fetch_stats(api: ValohaiAPI, execution_id: str) -> JSONObject | None:
-    """An execution's resource usage stats, if recorded."""
-    try:
-        return await api.get(f"executions/{execution_id}/stats/")
-    except ValohaiAPIError as error:
-        if error.status_code != HTTPStatus.NO_CONTENT:
-            raise
-        return None
+    """An execution's resource usage stats (`{"stats": …}`), or None when it recorded none."""
+    # the API answers 204 No Content, read as {}, when the execution has no stats
+    return await api.get(f"executions/{execution_id}/stats/") or None
 
 
 def describe_resource(
-    peak: JSONObject, used_key: str, total_key: str, *, divisor: int = 1, digits: int
-) -> ResourceUsage | None:
-    """One resource's peak use and total from a stats peak, divided by `divisor`; None when it has no data."""
+    readings: dict[str, JSONObject], used_key: str, total_key: str, *, divisor: int = 1, digits: int
+) -> dict[str, float | None] | None:
+    """
+    One resource's use in each of `readings` (stats readings by name: "peak", and others such as "current"), and its
+    total, divided by `divisor`; None when it has no data. Whether it has data, and its total, come from the peak.
+    """
+    peak = readings["peak"]
     # the API leaves out or nulls the fields it has no data for, such as GPU fields without GPUs
     used = peak.get(used_key)
     if used is None:
@@ -344,9 +343,33 @@ def describe_resource(
     # a 0 peak against an unknown total wasn't recorded, such as version 1 GPU memory or some VM dispatch runs' memory
     if used == 0 and total is None:
         return None
+    values = {name: reading.get(used_key) for name, reading in readings.items()}
     return {
-        "peak": round(used / divisor, digits),
+        **{name: round(value / divisor, digits) if value is not None else None for name, value in values.items()},
         "total": round(total / divisor, digits) if total is not None else None,
+    }
+
+
+def describe_resources(version: int, readings: dict[str, JSONObject]) -> dict[str, dict[str, float | None] | None]:
+    """
+    The use of CPU, memory and GPU in each of `readings` (stats readings by name, one of them "peak"), against what
+    the execution had, as in Usage: busy CPU cores, MiB, and busy GPUs.
+    """
+    if version == 1:
+        # version 1 stats derive num_cpus from the peak CPU usage, not from what the execution had
+        readings = {name: {**reading, "num_cpus": None} for name, reading in readings.items()}
+    return {
+        "cpu_cores": describe_resource(readings, "cpu_usage", "num_cpus", digits=2),
+        "memory_mib": describe_resource(readings, "memory_usage_kb", "memory_total_kb", divisor=1024, digits=1),
+        # GPU use is averaged over the GPUs on VMs but summed on Kubernetes; with one GPU, both are GPUs busy
+        "gpus": (
+            describe_resource(readings, "gpu_usage", "num_gpus", digits=2)
+            if readings["peak"].get("num_gpus") == 1
+            else None
+        ),
+        "gpu_memory_mib": describe_resource(
+            readings, "gpu_memory_usage_kb", "gpu_memory_total_kb", divisor=1024, digits=1
+        ),
     }
 
 
@@ -354,17 +377,7 @@ def describe_usage(stats: JSONObject | None) -> Usage | None:
     """An execution's peak usage of CPU, memory and GPU from its stats, against what it had."""
     if stats is None:
         return None
-    peak = stats["stats"]["peak"]
-    if stats["stats"]["version"] == 1:
-        # version 1 stats derive num_cpus from the peak CPU usage, not from what the execution had
-        peak = {**peak, "num_cpus": None}
-    return {
-        "cpu_cores": describe_resource(peak, "cpu_usage", "num_cpus", digits=2),
-        "memory_mib": describe_resource(peak, "memory_usage_kb", "memory_total_kb", divisor=1024, digits=1),
-        # GPU use is averaged over the GPUs on VMs but summed on Kubernetes; with one GPU, both are GPUs busy
-        "gpus": describe_resource(peak, "gpu_usage", "num_gpus", digits=2) if peak.get("num_gpus") == 1 else None,
-        "gpu_memory_mib": describe_resource(peak, "gpu_memory_usage_kb", "gpu_memory_total_kb", divisor=1024, digits=1),
-    }
+    return describe_resources(stats["stats"]["version"], {"peak": stats["stats"]["peak"]})
 
 
 @dataclass(frozen=True)
