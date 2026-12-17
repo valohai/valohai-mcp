@@ -2,6 +2,7 @@ import asyncio
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from http import HTTPStatus
 from typing import Literal, TypedDict
 from urllib.parse import urlsplit
 from uuid import UUID

@@ -39,7 +39,13 @@ class ValohaiAPI:
         return await self.request("POST", path, params=params, body=body)
 
     async def request(
-        self, method: str, path: str, *, params: QueryParams | None = None, body: JSONObject | None = None
+        self,
+        method: str,
+        path: str,
+        *,
+        params: QueryParams | None = None,
+        body: JSONObject | None = None,
+        also_accept: tuple[int, ...] = (),
     ) -> JSONObject:
         async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT_SECONDS) as client:
             resp = await client.request(
@@ -49,7 +55,7 @@ class ValohaiAPI:
                 json=body,
                 headers={"Authorization": f"Token {self.token}"},
             )
-        if not resp.is_success:
+        if not resp.is_success and resp.status_code not in also_accept:
             code = error_code(resp)
             hint = {"authentication_failed": self.auth_error_hint, "token_read_only": READ_ONLY_HINT}.get(code)
             raise ValohaiAPIError(method, path, resp.status_code, resp.text, hint)
