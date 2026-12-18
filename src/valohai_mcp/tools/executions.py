@@ -83,7 +83,7 @@ class OtherSource(TypedDict):
 class DatasetVersionSource(TypedDict):
     scheme: Literal["dataset"]
     dataset_version_id: str
-    dataset_version: str
+    dataset_version: str | None
     datums: list[DatumSource]
     datums_omitted: int
 
@@ -463,17 +463,24 @@ def describe_inputs(inputs: list[JSONObject]) -> list[JSONObject]:
     ]
 
 
-async def fetch_datum_source(api: ValohaiAPI, datum_id: str) -> DatumSource:
-    uri = f"datum://{datum_id}"
+async def fetch_input_detail(api: ValohaiAPI, path: str, params: QueryParams | None = None) -> JSONObject | None:
+    """Missing or inaccessible inputs shouldn't hide the rest of the execution's provenance."""
     try:
-        datum = await api.get(f"data/{datum_id}/")
+        return await api.get(path, params)
     except ValohaiAPIError as error:
         if error.authentication_failed or error.status_code not in {HTTPStatus.NOT_FOUND, HTTPStatus.FORBIDDEN}:
             raise
+        return None
+
+
+async def fetch_datum_source(api: ValohaiAPI, datum_id: str) -> DatumSource:
+    uri = f"datum://{datum_id}"
+    datum = await fetch_input_detail(api, f"data/{datum_id}/")
+    if datum is None:
         return {"datum": uri, "available": False, "producer": None}
 
     producer = datum["output_execution"]
-    source: DatumSource = {"datum": uri, "available": True, "producer": None}
+    source: DatumSource = {"datum": uri, "available": not datum["purged"], "producer": None}
     if producer is not None:  # An uploaded datum, for example, has no producing execution.
         source["producer"] = {
             "id": producer["id"],
@@ -511,7 +518,7 @@ def summarize_input_source(
         return {
             "scheme": "dataset",
             "dataset_version_id": source.version_id,
-            "dataset_version": versions[source.version_id],
+            "dataset_version": versions.get(source.version_id),
             "datums": [datums[datum_id] for datum_id in source.datum_ids],
             "datums_omitted": source.omitted,
         }
@@ -599,10 +606,11 @@ async def fetch_execution_inputs(api: ValohaiAPI, execution_id: str) -> Executio
     datums: dict[str, DatumSource] = {}
 
     async def fetch_version(version_id: str) -> None:
-        version = await api.get(f"dataset-versions/{version_id}/")
-        dataset_name = truncate(version["dataset"]["name"], MAX_INPUT_NAME_LENGTH)
-        version_name = truncate(version["name"], MAX_INPUT_NAME_LENGTH)
-        versions[version_id] = f"dataset://{dataset_name}/{version_name}"
+        version = await fetch_input_detail(
+            api, f"dataset-versions/{version_id}/", {"only": "name,dataset", "exclude": "files"}
+        )
+        if version is not None:
+            versions[version_id] = f"dataset://{version['dataset']['name']}/{version['name']}"
 
     async def fetch_datum(datum_id: str) -> None:
         datums[datum_id] = await fetch_datum_source(api, datum_id)
@@ -720,10 +728,12 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
 
         Returns up to 20 inputs, 20 sources and 20 datums total. Direct datums take priority. Datasets show
         the recorded version ID and URI, resolved datums and how many were omitted. Other sources show their
-        URI scheme and any dataset and model version IDs.
+        URI scheme and any dataset and model version IDs. The dataset_version URI is null if the version
+        is missing or inaccessible.
 
-        Missing or inaccessible datums have available=false. An available datum with producer=null has no
-        recorded producer. Pass a producer's ID to continue upstream.
+        Missing, inaccessible or purged datums have available=false. Purged datums still show any recorded
+        producer. An available datum with producer=null has no recorded producer. Pass a producer's ID to
+        continue upstream.
 
         Args:
             execution: The execution's ID, URL or counter (#57 or 57).
