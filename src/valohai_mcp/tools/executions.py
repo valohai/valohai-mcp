@@ -391,8 +391,13 @@ class FetchedExecution:
 
 
 @contextmanager
-def report_execution_not_found(reference: str, side: str | None = None) -> Generator[None]:
-    """Turn a 404 for the execution given as `reference` (one side of a comparison, if `side`) into a ToolError."""
+def report_execution_not_found(
+    reference: str, side: str | None = None, *, project_argument: str = "project_id"
+) -> Generator[None]:
+    """Turn a 404 for the execution given as `reference` (one side of a comparison, if `side`) into a ToolError.
+
+    `project_argument` is the name of the tool's argument that a counter needs, for the hint.
+    """
     try:
         yield
     except ValohaiAPIError as error:
@@ -401,7 +406,7 @@ def report_execution_not_found(reference: str, side: str | None = None) -> Gener
         side_note = f" ({side})" if side is not None else ""
         raise ToolError(
             f"Execution \"{reference}\"{side_note} wasn't found, or you don't have access to it. "
-            "Check the ID, URL or counter, and project_id for a counter."
+            f"Check the ID, URL or counter, and {project_argument} for a counter."
         ) from error
 
 
