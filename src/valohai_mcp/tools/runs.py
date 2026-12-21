@@ -13,10 +13,10 @@ from valohai_mcp.tools.context import fetch_project, project_name
 from valohai_mcp.tools.executions import (
     Metric,
     WhatRan,
+    api_execution_id,
     counter_from_reference,
     describe_resources,
     describe_what_ran,
-    execution_id_from_reference,
     fetch_stats,
     format_log_line,
     summarize_metrics,
@@ -443,16 +443,16 @@ class LogCursor(TypedDict):
 
 async def resolve_execution_id(api: ValohaiAPI, execution: str, project: str | None) -> str:
     """How the API addresses the execution that an ID, URL or counter (#57 or 57, in `project`) refers to."""
-    counter = counter_from_reference(execution)
-    if counter is None:
-        return execution_id_from_reference(execution)
-    if project is None:
-        raise ToolError(
-            f"Execution {execution} is a counter, and counters are numbered per project: pass the project too, "
-            "or give the execution's ID or URL instead."
-        )
-    # the API takes <project ID>:<counter> wherever it takes an execution's ID
-    return f"{(await fetch_project(api, project))['id']}:{counter}"
+    project_id = None
+    if counter_from_reference(execution) is not None:
+        # api_execution_id's own error names project_id, which the run tools don't have
+        if project is None:
+            raise ToolError(
+                f"Execution {execution} is a counter, and counters are numbered per project: pass the project too, "
+                "or give the execution's ID or URL instead."
+            )
+        project_id = (await fetch_project(api, project))["id"]
+    return api_execution_id(execution, project_id)
 
 
 def encode_cursor(cursor: LogCursor) -> str:
