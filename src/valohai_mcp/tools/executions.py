@@ -1,9 +1,10 @@
 import asyncio
+import re
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from http import HTTPStatus
-from typing import Literal, TypedDict
+from typing import Literal, NotRequired, TypedDict
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -24,19 +25,26 @@ MAX_LISTED_EXECUTIONS = 50
 EXECUTION_SEARCH_PAGE_SIZE = 20
 EXECUTION_SEARCH_MAX_PAGES = 3
 MAX_METRICS = 200
+MAX_INPUT_GROUPS = 20
+MAX_INPUT_SOURCES = 20
+MAX_INPUT_NAME_LENGTH = 200
+URI_SCHEME = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]{0,31}):")
 
 # the API's status filter values; "incomplete" covers created, queued, started and stopping
 ExecutionStatus = Literal["created", "queued", "started", "stopping", "stopped", "error", "complete", "incomplete"]
 
 
-class ExecutionSummary(TypedDict):
+class ExecutionReference(TypedDict):
     id: str
     counter: int
-    title: str
     step: str
     status: str
+    project: str  # Project ID for input producers and list results, name for execution details
+
+
+class ExecutionSummary(ExecutionReference):
+    title: str
     status_detail: str | None
-    project: str  # The project's name, or its ID where the API gives no name
     creator: str
     created: str
     ended: str | None
@@ -59,6 +67,29 @@ class ExecutionFilters(TypedDict, total=False):
     ctime_before: str | None
     using_datum: str | None
     tags: list[str] | None
+
+
+class DatumSource(TypedDict):
+    datum: str
+    available: bool
+    producer: ExecutionReference | None
+
+
+class OtherSource(TypedDict):
+    scheme: str | None
+    dataset_version_id: NotRequired[str]
+    model_version_id: NotRequired[str]
+
+
+class ExecutionInput(TypedDict):
+    name: str
+    sources: list[DatumSource | OtherSource]
+    sources_omitted: int
+
+
+class ExecutionInputs(TypedDict):
+    inputs: list[ExecutionInput]
+    inputs_omitted: int
 
 
 class WhatRan(TypedDict):
@@ -481,6 +512,40 @@ def describe_inputs(inputs: list[JSONObject]) -> list[JSONObject]:
     ]
 
 
+async def fetch_datum_source(api: ValohaiAPI, datum_id: str) -> DatumSource:
+    uri = f"datum://{datum_id}"
+    try:
+        datum = await api.get(f"data/{datum_id}/")
+    except ValohaiAPIError as error:
+        if error.authentication_failed or error.status_code not in {HTTPStatus.NOT_FOUND, HTTPStatus.FORBIDDEN}:
+            raise
+        return {"datum": uri, "available": False, "producer": None}
+
+    producer = datum["output_execution"]
+    source: DatumSource = {"datum": uri, "available": True, "producer": None}
+    if producer is not None:  # An uploaded datum, for example, has no producing execution.
+        source["producer"] = {
+            "id": producer["id"],
+            "project": producer["project"],
+            "counter": producer["counter"],
+            "step": producer["step"],
+            "status": producer["status"],
+        }
+    return source
+
+
+def summarize_input_source(source: JSONObject, datums: dict[str, DatumSource]) -> DatumSource | OtherSource:
+    if (datum_id := source.get("datum_id")) is not None:
+        return datums[datum_id]
+    scheme = URI_SCHEME.match(source.get("uri") or "")
+    summary: OtherSource = {"scheme": scheme[1].lower() if scheme else None}
+    if (dataset_version_id := source.get("dataset_version_id")) is not None:
+        summary["dataset_version_id"] = dataset_version_id
+    if (model_version_id := source.get("model_version_id")) is not None:
+        summary["model_version_id"] = model_version_id
+    return summary
+
+
 def is_plain_url(source: JSONObject) -> bool:
     """Whether an input source is nothing but a URL that expanded to itself."""
     # urls is missing when nothing was expanded, such as a wildcard that matched no files
@@ -617,6 +682,46 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
             "executions": [summarize_execution(row) for row in unique_rows.values()],
             # The API paginates raw rows, so advance by their count.
             "next_offset": offset + len(rows) if body["next"] is not None else None,
+        }
+
+    @mcp.tool
+    async def get_execution_inputs(execution: str, project_id: str | None = None) -> ExecutionInputs:
+        """List one execution's input datums and their producers. For downstream consumers, use find_executions_by_input.
+
+        Returns up to 20 named inputs and 20 sources total. Missing or inaccessible datums have available=false.
+        An available datum with producer=null has no recorded producer. Other sources show their URI scheme
+        and any dataset and model version IDs.
+
+        Args:
+            execution: The execution's ID, URL or counter (#57 or 57).
+            project_id: The project's ID (UUID), required for a counter.
+        """
+        api = get_request_api(settings)
+        execution_id = api_execution_id(execution, project_id)
+        detail = await api.get(f"executions/{execution_id}/", {"include": "input_sources"})
+        inputs = detail["inputs"]
+        groups = []
+        remaining = MAX_INPUT_SOURCES
+        for item in inputs[:MAX_INPUT_GROUPS]:
+            sources = item["sources"][:remaining]
+            groups.append((item, sources))
+            remaining -= len(sources)
+
+        datum_ids = dict.fromkeys(
+            s["datum_id"] for _, sources in groups for s in sources if s.get("datum_id") is not None
+        )
+        fetched = await asyncio.gather(*(fetch_datum_source(api, datum_id) for datum_id in datum_ids))
+        datums = dict(zip(datum_ids, fetched, strict=True))
+        return {
+            "inputs": [
+                {
+                    "name": truncate(item["name"], MAX_INPUT_NAME_LENGTH),
+                    "sources": [summarize_input_source(source, datums) for source in sources],
+                    "sources_omitted": len(item["sources"]) - len(sources),
+                }
+                for item, sources in groups
+            ],
+            "inputs_omitted": len(inputs) - len(groups),
         }
 
     @mcp.tool

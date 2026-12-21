@@ -16,10 +16,13 @@ READ_ONLY_HINT = (
 
 
 class ValohaiAPIError(ToolError):
-    def __init__(self, method: str, path: str, status_code: int, body: str, hint: str | None = None) -> None:
-        message = f"Valohai API request {method} {path} failed with HTTP {status_code}: {body}"
+    def __init__(self, method: str, path: str, resp: httpx.Response, auth_error_hint: str | None) -> None:
+        self.status_code = resp.status_code
+        code = error_code(resp)
+        self.authentication_failed = code == "authentication_failed"
+        hint = {"authentication_failed": auth_error_hint, "token_read_only": READ_ONLY_HINT}.get(code)
+        message = f"Valohai API request {method} {path} failed with HTTP {self.status_code}: {resp.text}"
         super().__init__(f"{message}\n{hint}" if hint else message)
-        self.status_code = status_code
 
 
 @dataclass(frozen=True)
@@ -56,9 +59,7 @@ class ValohaiAPI:
                 headers={"Authorization": f"Token {self.token}"},
             )
         if not resp.is_success and resp.status_code not in also_accept:
-            code = error_code(resp)
-            hint = {"authentication_failed": self.auth_error_hint, "token_read_only": READ_ONLY_HINT}.get(code)
-            raise ValohaiAPIError(method, path, resp.status_code, resp.text, hint)
+            raise ValohaiAPIError(method, path, resp, self.auth_error_hint)
         # 204 No Content, such as an execution's stats before it has any
         return resp.json() if resp.content else {}
 
