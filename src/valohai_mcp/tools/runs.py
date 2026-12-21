@@ -19,6 +19,7 @@ from valohai_mcp.tools.executions import (
     describe_what_ran,
     fetch_stats,
     format_log_line,
+    report_execution_not_found,
     summarize_metrics,
 )
 from valohai_mcp.tools.projects import MAX_SCANNED_ENVIRONMENTS, CommitInfo, find_commit, summarize_commit
@@ -786,7 +787,8 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         """
         api = get_request_api(settings)
         execution_id = await resolve_execution_id(api, execution, project)
-        return await read_logs(api, execution_id, stream, tail, since_cursor)
+        with report_execution_not_found(execution, project_argument="project"):
+            return await read_logs(api, execution_id, stream, tail, since_cursor)
 
     @mcp.tool
     async def get_execution_status(
@@ -808,7 +810,9 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
             since_cursor: The log.next_cursor of an earlier call on this execution.
         """
         api = get_request_api(settings)
-        return await fetch_status(api, await resolve_execution_id(api, execution, project), since_cursor)
+        execution_id = await resolve_execution_id(api, execution, project)
+        with report_execution_not_found(execution, project_argument="project"):
+            return await fetch_status(api, execution_id, since_cursor)
 
     @mcp.tool
     async def get_execution_report(execution: str, project: str | None = None) -> ExecutionReport:
@@ -826,7 +830,9 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
             project: The project's ID, owner/name, URL or name; needed for a counter.
         """
         api = get_request_api(settings)
-        return await fetch_report(api, await resolve_execution_id(api, execution, project))
+        execution_id = await resolve_execution_id(api, execution, project)
+        with report_execution_not_found(execution, project_argument="project"):
+            return await fetch_report(api, execution_id)
 
     @mcp.tool
     async def stop_execution(execution: str, project: str | None = None) -> StopResult:
@@ -840,4 +846,6 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
             project: The project's ID, owner/name, URL or name; needed for a counter.
         """
         api = get_request_api(settings)
-        return await stop(api, await resolve_execution_id(api, execution, project))
+        execution_id = await resolve_execution_id(api, execution, project)
+        with report_execution_not_found(execution, project_argument="project"):
+            return await stop(api, execution_id)

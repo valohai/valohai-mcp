@@ -1,5 +1,6 @@
 import copy
 import json
+from http import HTTPStatus
 
 import httpx
 import pytest
@@ -518,6 +519,45 @@ async def test_report_of_running_execution(server: ASGIServer, valohai_api: resp
         await call_get_execution_report(server, {"execution": EXECUTION_ID})
 
 
+@pytest.mark.parametrize(
+    ("tool", "arguments", "paths"),
+    [
+        pytest.param("get_execution_report", {"execution": EXECUTION_ID}, [f"executions/{EXECUTION_ID}/"], id="report"),
+        # its requests run in parallel, and any can be the first to fail
+        pytest.param(
+            "get_execution_status",
+            {"execution": EXECUTION_ID},
+            [f"executions/{EXECUTION_ID}/{path}" for path in ["", "stats/", "events/"]],
+            id="status",
+        ),
+        # named as the user gave it, not as <project ID>:2
+        pytest.param(
+            "get_execution_logs",
+            {"execution": "#2", "project": "acme/churn"},
+            [f"executions/{PROJECT_ID}:2/events/"],
+            id="logs by counter",
+        ),
+    ],
+)
+async def test_read_unknown_execution(
+    server: ASGIServer, valohai_api: respx.MockRouter, tool: str, arguments: dict, paths: list[str]
+):
+    """The API answers Not Found for a missing or inaccessible execution; the hint names the run tools' `project`."""
+    valohai_api.get("projects/acme/churn/").respond(json=PROJECT)  # for the counter
+    for path in paths:
+        # from the local API
+        valohai_api.get(path).respond(HTTPStatus.NOT_FOUND, json={"message": "Not found.", "code": "not_found"})
+
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        with pytest.raises(ToolError) as error:
+            await client.call_tool(tool, arguments)
+
+    assert str(error.value) == (
+        f"Execution \"{arguments['execution']}\" wasn't found, or you don't have access to it. "
+        "Check the ID, URL or counter, and project for a counter."
+    )
+
+
 async def call_stop_execution(server: ASGIServer, arguments: dict) -> dict:
     async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
         result = await client.call_tool("stop_execution", arguments)
@@ -543,3 +583,19 @@ async def test_stop_ended_execution(server: ASGIServer, valohai_api: respx.MockR
     result = await call_stop_execution(server, {"execution": EXECUTION_ID})
 
     assert result["message"] == "Not stopped: the execution is complete already."
+
+
+async def test_stop_unknown_execution(server: ASGIServer, valohai_api: respx.MockRouter):
+    valohai_api.post(f"executions/{EXECUTION_ID}/stop/").respond(
+        # from the local API
+        HTTPStatus.NOT_FOUND,
+        json={"message": "Not found.", "code": "not_found"},
+    )
+
+    with pytest.raises(ToolError) as error:
+        await call_stop_execution(server, {"execution": EXECUTION_ID})
+
+    assert str(error.value) == (
+        f"Execution \"{EXECUTION_ID}\" wasn't found, or you don't have access to it. "
+        "Check the ID, URL or counter, and project for a counter."
+    )
