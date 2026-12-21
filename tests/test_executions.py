@@ -61,6 +61,7 @@ EXECUTION_DETAIL = {
 }
 # the API gives input sources only when asked for, so detail mocks answer only requests that ask
 DETAIL_PARAMS = {"include": "input_sources"}
+VERSION_PARAMS = {"only": "name,dataset", "exclude": "files"}
 
 EXECUTION_SUMMARY = {
     "id": EXECUTION_ID,
@@ -211,6 +212,9 @@ async def test_get_execution_inputs(server: ASGIServer, valohai_api: respx.MockR
         },
         {"name": "test", "sources": [omitted]},
     ]
+    valohai_api.get(f"dataset-versions/{dataset_version_id}/", params=VERSION_PARAMS).respond(
+        json={"dataset": {"name": "images"}, "name": "v1"}
+    )
     project = EXECUTION["project"]
     valohai_api.get(f"executions/{project}:4/", params=DETAIL_PARAMS).respond(json={"inputs": inputs})
     producer = {
@@ -220,10 +224,12 @@ async def test_get_execution_inputs(server: ASGIServer, valohai_api: respx.MockR
         "step": "preprocess",
         "status": "complete",
     }
-    produced = valohai_api.get(f"data/{DATUM_ID}/").respond(json={"output_execution": {**producer, "url": signed}})
+    produced = valohai_api.get(f"data/{DATUM_ID}/").respond(
+        json={"purged": False, "output_execution": {**producer, "url": signed}}
+    )
     valohai_api.get(f"data/{missing_id}/").respond(404)
     valohai_api.get(f"data/{denied_id}/").respond(403, json={"code": "permission_denied"})
-    uploaded = valohai_api.get(f"data/{uploaded_id}/").respond(json={"output_execution": None})
+    uploaded = valohai_api.get(f"data/{uploaded_id}/").respond(json={"purged": False, "output_execution": None})
 
     async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
         result = await client.call_tool("get_execution_inputs", {"execution": "#4", "project_id": project})
@@ -239,7 +245,13 @@ async def test_get_execution_inputs(server: ASGIServer, valohai_api: respx.MockR
                     {"datum": f"datum://{uploaded_id}", "producer": None, "available": True},
                     {"datum": f"datum://{missing_id}", "producer": None, "available": False},
                     {"datum": f"datum://{denied_id}", "producer": None, "available": False},
-                    {"scheme": "dataset", "dataset_version_id": dataset_version_id},
+                    {
+                        "scheme": "dataset",
+                        "dataset_version_id": dataset_version_id,
+                        "dataset_version": "dataset://images/v1",
+                        "datums": [],
+                        "datums_omitted": 0,
+                    },
                     {
                         "scheme": "model",
                         "model_version_id": model_version_id,
@@ -256,15 +268,143 @@ async def test_get_execution_inputs(server: ASGIServer, valohai_api: respx.MockR
     assert produced.call_count == uploaded.call_count == 1
 
 
+V3_ID = "01a30000-0000-7000-8000-000000000001"
+V4_ID = "01a30000-0000-7000-8000-000000000002"
+DATUM_URI = f"datum://{DATUM_ID}"
+
+
 @pytest.mark.parametrize(("status", "code"), [(403, "authentication_failed"), (500, "internal_server_error")])
-async def test_input_lookup_error(server: ASGIServer, valohai_api: respx.MockRouter, status: int, code: str):
-    inputs = [{"name": "train", "sources": [{"datum_id": DATUM_ID}]}]
+@pytest.mark.parametrize(
+    "lookup",
+    [({"datum_id": DATUM_ID}, f"data/{DATUM_ID}/"), ({"dataset_version_id": V3_ID}, f"dataset-versions/{V3_ID}/")],
+)
+async def test_input_lookup_error(
+    server: ASGIServer, valohai_api: respx.MockRouter, status: int, code: str, lookup: tuple[dict[str, str], str]
+):
+    source, path = lookup
+    inputs = [{"name": "train", "sources": [source]}]
     valohai_api.get(f"executions/{EXECUTION_ID}/", params=DETAIL_PARAMS).respond(json={"inputs": inputs})
-    valohai_api.get(f"data/{DATUM_ID}/").respond(status, json={"code": code})
+    valohai_api.get(path).respond(status, json={"code": code})
 
     async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
-        with pytest.raises(ToolError, match=f"GET data/{DATUM_ID}/ failed with HTTP {status}"):
+        with pytest.raises(ToolError, match=f"GET {path} failed with HTTP {status}"):
             await client.call_tool("get_execution_inputs", {"execution": EXECUTION_ID})
+
+
+async def test_get_execution_inputs_datasets(
+    server: ASGIServer, valohai_api: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(executions, "MAX_INPUT_SOURCES", 6)
+    monkeypatch.setattr(executions, "MAX_INPUT_NAME_LENGTH", 5)
+    upload_id = "0192f0a1-2b3c-7d4e-8f90-123456789abd"
+    upload_uri = f"datum://{upload_id}"
+    invalid = ["https://storage.example/file?sig=private", "datum://alias", f"{DATUM_URI}?sig=private", DATUM_ID]
+    alias = {
+        "uri": "dataset://observations/latest",
+        "dataset_version_id": V3_ID,
+        "urls": [*invalid, DATUM_URI, upload_uri, DATUM_URI],
+    }
+    other = {"uri": "dataset://observations/v4", "dataset_version_id": V4_ID}
+    omitted = "datum://0192f0a1-2b3c-7d4e-8f90-123456789abe"
+    model = {
+        "uri": "model://classifier/v2",
+        "model_version_id": "01a30000-0000-7000-8000-000000000003",
+        "dataset_version_id": "01a30000-0000-7000-8000-000000000004",
+        "urls": [omitted],
+    }
+    inputs = [
+        {"name": "train", "sources": [alias]},
+        {
+            "name": "test",
+            "sources": [
+                {**other, "urls": [DATUM_URI, omitted]},
+                other,
+                model,
+                {"datum_id": DATUM_ID},
+                {"datum_id": DATUM_ID},
+                {"dataset_version_id": "01a30000-0000-7000-8000-000000000005"},
+            ],
+        },
+    ]
+    producer = {
+        "id": BOB_EXECUTION_ID,
+        "project": EXECUTION["project"],
+        "counter": 3,
+        "step": "preprocess",
+        "status": "complete",
+    }
+    routes = [
+        valohai_api.get(f"executions/{EXECUTION_ID}/", params=DETAIL_PARAMS).respond(json={"inputs": inputs}),
+        valohai_api.get(f"dataset-versions/{V3_ID}/", params=VERSION_PARAMS).respond(
+            json={"dataset": {"name": "observations"}, "name": "v3"}
+        ),
+        valohai_api.get(f"dataset-versions/{V4_ID}/", params=VERSION_PARAMS).respond(
+            json={"dataset": {"name": "observations"}, "name": "v4"}
+        ),
+        valohai_api.get(f"data/{DATUM_ID}/").respond(json={"purged": True, "output_execution": producer}),
+        valohai_api.get(f"data/{upload_id}/").respond(json={"purged": False, "output_execution": None}),
+    ]
+
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        result = await client.call_tool("get_execution_inputs", {"execution": EXECUTION_ID})
+
+    datum = {"datum": DATUM_URI, "producer": producer, "available": False}
+    model_source = {
+        "scheme": "model",
+        "model_version_id": model["model_version_id"],
+        "dataset_version_id": model["dataset_version_id"],
+    }
+    first = {
+        "scheme": "dataset",
+        "dataset_version_id": V3_ID,
+        "dataset_version": "dataset://observations/v3",
+        "datums": [datum, {"datum": upload_uri, "producer": None, "available": True}, datum],
+        "datums_omitted": 0,
+    }
+    second = {
+        "scheme": "dataset",
+        "dataset_version_id": V4_ID,
+        "dataset_version": "dataset://observations/v4",
+        "datums": [],
+        "datums_omitted": 0,
+    }
+    assert result.structured_content == {
+        "inputs": [
+            {"name": "train", "sources": [first], "sources_omitted": 0},
+            {
+                "name": "test",
+                "sources": [{**second, "datums": [datum], "datums_omitted": 1}, second, model_source, datum, datum],
+                "sources_omitted": 1,
+            },
+        ],
+        "inputs_omitted": 0,
+    }
+    assert all(route.call_count == 1 for route in routes)
+
+
+@pytest.mark.parametrize("status", [403, 404])
+async def test_inaccessible_dataset_version(server: ASGIServer, valohai_api: respx.MockRouter, status: int):
+    source = {"dataset_version_id": V3_ID, "urls": [DATUM_URI]}
+    valohai_api.get(f"executions/{EXECUTION_ID}/", params=DETAIL_PARAMS).respond(
+        json={"inputs": [{"name": "train", "sources": [source]}]},
+    )
+    valohai_api.get(f"dataset-versions/{V3_ID}/", params=VERSION_PARAMS).respond(status)
+    valohai_api.get(f"data/{DATUM_ID}/").respond(json={"purged": False, "output_execution": None})
+
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        result = await client.call_tool("get_execution_inputs", {"execution": EXECUTION_ID})
+
+    dataset = {
+        "scheme": "dataset",
+        "dataset_version_id": V3_ID,
+        "dataset_version": None,
+        "datums": [{"datum": DATUM_URI, "available": True, "producer": None}],
+        "datums_omitted": 0,
+    }
+    assert result.structured_content == {
+        "inputs": [{"name": "train", "sources": [dataset], "sources_omitted": 0}],
+        "inputs_omitted": 0,
+    }
 
 
 async def test_latest_failure_details(server: ASGIServer, valohai_api: respx.MockRouter):
