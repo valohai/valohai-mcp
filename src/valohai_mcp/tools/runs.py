@@ -568,22 +568,16 @@ async def fetch_status(api: ValohaiAPI, execution_id: str, since_cursor: str | N
     }
 
 
-def average_readings(windows: list[JSONObject]) -> tuple[JSONObject, JSONObject]:
-    """
-    The average and the maximum of each stat over aggregate stats windows, weighted by their sample counts.
-    The machine's size (CPU and GPU counts, total memory) isn't averaged: both give its maximum.
-    """
+def average_readings(windows: list[JSONObject]) -> JSONObject:
+    """The average use of each resource over aggregate stats windows, weighted by their sample counts."""
     weights = [w.get("n_entries") or 1 for w in windows]  # left out by older workers
     average: JSONObject = {}
-    peak: JSONObject = {}
     for key in windows[0]["avg"]:
-        peak[key] = max(w["max"][key] for w in windows if key in w["max"])
         if key.startswith("num_") or key.endswith("_total_kb"):
-            average[key] = peak[key]
             continue
         values = [(w["avg"][key], weight) for w, weight in zip(windows, weights, strict=True) if key in w["avg"]]
         average[key] = sum(v * weight for v, weight in values) / sum(weight for _, weight in values)
-    return average, peak
+    return average
 
 
 def average_percent(resource: ResourceUsageAverage | None) -> float | None:
@@ -613,14 +607,18 @@ def usage_hints(resources: dict[str, ResourceUsageAverage | None], environment_h
     return hints
 
 
-def summarize_usage(aggregate_stats: JSONObject, environment_has_gpu: bool) -> UsageSummary | None:
+def summarize_usage(
+    stats: JSONObject | None, aggregate_stats: JSONObject, environment_has_gpu: bool
+) -> UsageSummary | None:
     # the API answers 204 No Content, read as {}, when the execution has no stats
     windows = aggregate_stats.get("aggregate_stats")
-    if not windows:
+    if stats is None or not windows:
         return None
-    average, peak = average_readings(windows)
-    # aggregate stats come only from version 2 workers
-    resources = describe_resources(2, {"average": average, "peak": peak})
+    # the peak from stats/ covers every sample, while a window can miss the run's last seconds
+    readings = stats["stats"]
+    resources = describe_resources(
+        readings["version"], {"average": average_readings(windows), "peak": readings["peak"]}
+    )
     return {**resources, "hints": usage_hints(resources, environment_has_gpu)}
 
 
@@ -669,8 +667,9 @@ async def fetch_report(api: ValohaiAPI, execution_id: str) -> ExecutionReport:
             f"NOT_FINISHED: Execution #{detail['counter']} is {detail['status']}, so there is no report yet. Follow it "
             "with get_execution_status, and ask for the report once finished is true."
         )
-    stream, aggregate_stats, events, outputs = await asyncio.gather(
+    stream, stats, aggregate_stats, events, outputs = await asyncio.gather(
         api.get(f"executions/{execution_id}/metadata/"),
+        fetch_stats(api, execution_id),
         api.get(f"executions/{execution_id}/aggregate_stats/"),
         api.get(f"executions/{execution_id}/events/", {"limit": LOG_EVENTS_READ}),
         api.get(f"executions/{execution_id}/outputs/"),
@@ -685,7 +684,7 @@ async def fetch_report(api: ValohaiAPI, execution_id: str) -> ExecutionReport:
         "metrics": metrics,
         "metrics_left_out": metrics_left_out,
         "metrics_omitted": metrics_omitted,
-        "usage": summarize_usage(aggregate_stats, detail["environment"]["has_gpu"]),
+        "usage": summarize_usage(stats, aggregate_stats, detail["environment"]["has_gpu"]),
         # the outputs endpoint isn't paginated: it gives a list
         "outputs": [summarize_output(o) for o in outputs[:MAX_REPORT_OUTPUTS]],
         "outputs_total": len(outputs),
@@ -820,7 +819,8 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         Summarize a finished execution (complete, error or stopped), to report on it to the user: what ran (commit,
         step, environment, parameters, inputs), the outcome (for a failure, the last stderr and status lines),
         timing (queued, run and total time), price, each metric's final, min and max value, average and peak CPU,
-        memory and GPU use (busy CPU cores, MiB, busy GPUs; each against what it had) with hints of clear under-use,
+        memory and GPU use (busy CPU cores, MiB, busy GPUs; each against what it had; the peak over the whole run)
+        with hints of clear under-use,
         and the output files with their datum URLs.
 
         For an execution that hasn't finished, it fails with NOT_FINISHED: follow it with get_execution_status.
