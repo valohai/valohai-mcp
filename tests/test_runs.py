@@ -530,6 +530,33 @@ async def test_report_of_latest(server: ASGIServer, valohai_api: respx.MockRoute
     assert result["execution"]["id"] == EXECUTION_ID
 
 
+async def test_report_of_latest_of_step(server: ASGIServer, valohai_api: respx.MockRouter):
+    """
+    The step matches exactly
+
+    Verify that the match works even though the API's step filter matches by prefix.
+    Our step, 'train', must not match another step called 'train-large'.
+    """
+    other_step = {**FAILED_EXECUTION_DETAIL, "id": "01a251c5-0b3e-7d21-9f6a-2c8e4b7d1a90", "step": "train-large"}
+    of_step = FAILED_EXECUTION_DETAIL
+    valohai_api.get("executions/").respond(
+        json=page([
+            {**execution, "project": PROJECT_ID, "creator_name": "alice"} for execution in (other_step, of_step)
+        ])
+    )
+    # both can be reported on, so that a wrong pick shows in the result
+    for execution in (other_step, of_step):
+        valohai_api.get(f"executions/{execution['id']}/").respond(json=execution)
+        valohai_api.get(f"executions/{execution['id']}/metadata/").respond(json=[])
+        valohai_api.get(f"executions/{execution['id']}/aggregate_stats/").respond(HTTPStatus.NO_CONTENT)
+        valohai_api.get(f"executions/{execution['id']}/events/").respond(json=events_page([]))
+        valohai_api.get(f"executions/{execution['id']}/outputs/").respond(json=[])
+
+    result = await call_get_execution_report(server, {"execution": "latest", "step": "train"})
+
+    assert result["execution"]["id"] == EXECUTION_ID
+
+
 async def test_report_of_running_execution(server: ASGIServer, valohai_api: respx.MockRouter):
     valohai_api.get(f"executions/{EXECUTION_ID}/").respond(json=EXECUTION_DETAIL)
 
