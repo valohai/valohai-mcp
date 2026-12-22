@@ -12,6 +12,7 @@ from valohai_mcp.auth import get_request_api
 from valohai_mcp.settings import Settings
 from valohai_mcp.tools.context import ENDED_STATUSES, fetch_project, project_name
 from valohai_mcp.tools.executions import (
+    ExecutionFilters,
     Metric,
     WhatRan,
     api_execution_id,
@@ -19,10 +20,10 @@ from valohai_mcp.tools.executions import (
     describe_resources,
     describe_what_ran,
     fetch_current_user_id,
-    fetch_execution_id,
     fetch_stats,
     format_log_line,
     report_execution_not_found,
+    require_latest_execution_id,
     summarize_metrics,
 )
 from valohai_mcp.tools.projects import MAX_SCANNED_ENVIRONMENTS, CommitInfo, find_commit, summarize_commit
@@ -473,7 +474,8 @@ async def resolve_latest_execution_id(
     """
     project_id = (await fetch_project(api, project))["id"] if project is not None else None
     creator = await fetch_current_user_id(api) if only_mine else None
-    return await fetch_execution_id(api, "latest", project_id, creator=creator, step=step, statuses=statuses)
+    filters: ExecutionFilters = {"creator": creator, "project": project_id, "step": step}
+    return await require_latest_execution_id(api, filters=filters, statuses=statuses)
 
 
 def encode_cursor(cursor: LogCursor) -> str:

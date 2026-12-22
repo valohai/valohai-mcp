@@ -287,30 +287,28 @@ def api_execution_id(reference: str, project_id: str | None, *, project_argument
     return f"{project_id}:{counter}"
 
 
-async def fetch_execution_id(  # ruff: ignore[too-many-arguments]  # the keywords narrow "latest"
+async def fetch_execution_id(
     api: ValohaiAPI,
     reference: str,
     project_id: str | None,
     *,
     creator: int | None,
-    step: str | None = None,
-    statuses: Collection[str] | None = None,
 ) -> str:
-    """
-    How the API addresses `reference`: "latest" (the newest execution, of `step` and with one of `statuses` if
-    given), or any reference `api_execution_id` takes.
-    """
-    if reference != "latest":
-        return api_execution_id(reference, project_id)
+    """How the API addresses `reference`: "latest" (the newest execution), or any reference `api_execution_id` takes."""
+    if reference == "latest":
+        return await require_latest_execution_id(api, filters={"creator": creator, "project": project_id})
+    return api_execution_id(reference, project_id)
 
-    filters: ExecutionFilters = {"creator": creator, "project": project_id, "step": step}
+
+async def require_latest_execution_id(
+    api: ValohaiAPI, *, filters: ExecutionFilters, statuses: Collection[str] | None = None
+) -> str:
+    """The ID of the newest execution that matches, for "latest"; if none does, an error that says what was looked for."""
     search = await find_latest_execution(api, filters=filters, statuses=statuses)
     if search.execution_id is not None:
         return search.execution_id
-    if step is None and statuses is None:
-        raise ToolError('No executions to use as "latest".')
 
-    looked_for = describe_latest(step, statuses)
+    looked_for = describe_latest(filters.get("step"), statuses)
     if search.exhausted:
         raise ToolError(f'No {looked_for} to use as "latest".')
     raise ToolError(
