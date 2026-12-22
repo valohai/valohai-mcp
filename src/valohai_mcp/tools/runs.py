@@ -578,12 +578,10 @@ def averaged_keys(windows: list[JSONObject]) -> set[str]:
 
 
 def average_readings(windows: list[JSONObject]) -> JSONObject:
-    """The average use of each resource over aggregate stats windows, weighted by their sample counts."""
+    """Each reading's average over aggregate stats windows, weighted by their sample counts."""
     weights = [w.get("n_entries") or 1 for w in windows]  # left out by older workers
     average: JSONObject = {}
     for key in averaged_keys(windows):
-        if key.startswith("num_") or key.endswith("_total_kb"):
-            continue
         values = [(w["avg"][key], weight) for w, weight in zip(windows, weights, strict=True) if key in w["avg"]]
         average[key] = sum(v * weight for v, weight in values) / sum(weight for _, weight in values)
     return average
