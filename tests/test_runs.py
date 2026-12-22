@@ -426,6 +426,16 @@ async def call_get_execution_report(server: ASGIServer, arguments: dict) -> dict
     return result.structured_content
 
 
+@pytest.fixture
+def completed_execution(valohai_api: respx.MockRouter) -> respx.MockRouter:
+    """A complete execution with no metrics, log lines or outputs: everything in its report but the usage."""
+    valohai_api.get(f"executions/{EXECUTION_ID}/").respond(json={**FAILED_EXECUTION_DETAIL, "status": "complete"})
+    valohai_api.get(f"executions/{EXECUTION_ID}/metadata/").respond(json=[])
+    valohai_api.get(f"executions/{EXECUTION_ID}/events/").respond(json=events_page([]))
+    valohai_api.get(f"executions/{EXECUTION_ID}/outputs/").respond(json=[])
+    return valohai_api
+
+
 async def test_report_of_failed_execution(server: ASGIServer, valohai_api: respx.MockRouter):
     valohai_api.get(f"executions/{EXECUTION_ID}/").respond(json=FAILED_EXECUTION_DETAIL)
     valohai_api.get(f"executions/{EXECUTION_ID}/metadata/").respond(
@@ -514,15 +524,11 @@ async def test_report_of_failed_execution(server: ASGIServer, valohai_api: respx
     }
 
 
-async def test_report_peak_from_stats(server: ASGIServer, valohai_api: respx.MockRouter):
+async def test_report_peak_from_stats(server: ASGIServer, completed_execution: respx.MockRouter):
     """
     The peak and total come from stats/, the averages from the windows: a window is cut only once enough time has
     passed, so a spike in a run's last seconds can be in no window.
     """
-    valohai_api.get(f"executions/{EXECUTION_ID}/").respond(json={**FAILED_EXECUTION_DETAIL, "status": "complete"})
-    valohai_api.get(f"executions/{EXECUTION_ID}/metadata/").respond(json=[])
-    valohai_api.get(f"executions/{EXECUTION_ID}/events/").respond(json=events_page([]))
-    valohai_api.get(f"executions/{EXECUTION_ID}/outputs/").respond(json=[])
     # from a local Valohai's complete run, trimmed
     peak = {
         "cpu_usage": 1.643244921552436,
@@ -534,7 +540,7 @@ async def test_report_peak_from_stats(server: ASGIServer, valohai_api: respx.Moc
         "gpu_memory_usage_kb": 7851546,
         "gpu_memory_total_kb": 9167872,
     }
-    valohai_api.get(f"executions/{EXECUTION_ID}/stats/").respond(
+    completed_execution.get(f"executions/{EXECUTION_ID}/stats/").respond(
         json={"stats": {"version": 2, "current": peak, "peak": peak}}
     )
     window = {
@@ -553,7 +559,7 @@ async def test_report_peak_from_stats(server: ASGIServer, valohai_api: respx.Moc
         # cut before the memory spike in the run's last second
         "max": {**peak, "memory_usage_kb": 524288},
     }
-    valohai_api.get(f"executions/{EXECUTION_ID}/aggregate_stats/").respond(json={"aggregate_stats": [window]})
+    completed_execution.get(f"executions/{EXECUTION_ID}/aggregate_stats/").respond(json={"aggregate_stats": [window]})
 
     result = await call_get_execution_report(server, {"execution": EXECUTION_ID})
 
@@ -567,12 +573,8 @@ async def test_report_peak_from_stats(server: ASGIServer, valohai_api: respx.Moc
     }
 
 
-async def test_report_averages_over_all_windows(server: ASGIServer, valohai_api: respx.MockRouter):
+async def test_report_averages_over_all_windows(server: ASGIServer, completed_execution: respx.MockRouter):
     """A window has only the readings it had samples for, such as GPU readings that start after the container."""
-    valohai_api.get(f"executions/{EXECUTION_ID}/").respond(json={**FAILED_EXECUTION_DETAIL, "status": "complete"})
-    valohai_api.get(f"executions/{EXECUTION_ID}/metadata/").respond(json=[])
-    valohai_api.get(f"executions/{EXECUTION_ID}/events/").respond(json=events_page([]))
-    valohai_api.get(f"executions/{EXECUTION_ID}/outputs/").respond(json=[])
     peak = {
         "cpu_usage": 2.0,
         "num_cpus": 4,
@@ -583,7 +585,7 @@ async def test_report_averages_over_all_windows(server: ASGIServer, valohai_api:
         "gpu_memory_usage_kb": 5242880,
         "gpu_memory_total_kb": 8388608,
     }
-    valohai_api.get(f"executions/{EXECUTION_ID}/stats/").respond(
+    completed_execution.get(f"executions/{EXECUTION_ID}/stats/").respond(
         json={"stats": {"version": 2, "current": peak, "peak": peak}}
     )
     windows = [
@@ -598,7 +600,7 @@ async def test_report_averages_over_all_windows(server: ASGIServer, valohai_api:
             },
         },
     ]
-    valohai_api.get(f"executions/{EXECUTION_ID}/aggregate_stats/").respond(json={"aggregate_stats": windows})
+    completed_execution.get(f"executions/{EXECUTION_ID}/aggregate_stats/").respond(json={"aggregate_stats": windows})
 
     result = await call_get_execution_report(server, {"execution": EXECUTION_ID})
 
@@ -613,17 +615,13 @@ async def test_report_averages_over_all_windows(server: ASGIServer, valohai_api:
     }
 
 
-async def test_report_peak_without_windows(server: ASGIServer, valohai_api: respx.MockRouter):
+async def test_report_peak_without_windows(server: ASGIServer, completed_execution: respx.MockRouter):
     """A run shorter than one window has a peak but no averages."""
-    valohai_api.get(f"executions/{EXECUTION_ID}/").respond(json={**FAILED_EXECUTION_DETAIL, "status": "complete"})
-    valohai_api.get(f"executions/{EXECUTION_ID}/metadata/").respond(json=[])
-    valohai_api.get(f"executions/{EXECUTION_ID}/events/").respond(json=events_page([]))
-    valohai_api.get(f"executions/{EXECUTION_ID}/outputs/").respond(json=[])
     peak = {"cpu_usage": 2.0, "num_cpus": 4, "memory_usage_kb": 786432, "memory_total_kb": 1048576}
-    valohai_api.get(f"executions/{EXECUTION_ID}/stats/").respond(
+    completed_execution.get(f"executions/{EXECUTION_ID}/stats/").respond(
         json={"stats": {"version": 2, "current": peak, "peak": peak}}
     )
-    valohai_api.get(f"executions/{EXECUTION_ID}/aggregate_stats/").respond(HTTPStatus.NO_CONTENT)
+    completed_execution.get(f"executions/{EXECUTION_ID}/aggregate_stats/").respond(HTTPStatus.NO_CONTENT)
 
     result = await call_get_execution_report(server, {"execution": EXECUTION_ID})
 
@@ -636,14 +634,13 @@ async def test_report_peak_without_windows(server: ASGIServer, valohai_api: resp
     }
 
 
-async def test_report_without_stats(server: ASGIServer, valohai_api: respx.MockRouter):
+async def test_report_without_stats(server: ASGIServer, completed_execution: respx.MockRouter):
     """An execution stopped before it ran, or run by a worker that records no stats, has no usage."""
-    valohai_api.get(f"executions/{EXECUTION_ID}/").respond(json={**FAILED_EXECUTION_DETAIL, "status": "complete"})
-    valohai_api.get(f"executions/{EXECUTION_ID}/metadata/").respond(json=[])
-    valohai_api.get(f"executions/{EXECUTION_ID}/events/").respond(json=events_page([]))
-    valohai_api.get(f"executions/{EXECUTION_ID}/outputs/").respond(json=[])
-    valohai_api.get(f"executions/{EXECUTION_ID}/stats/").respond(HTTPStatus.NO_CONTENT)
-    valohai_api.get(f"executions/{EXECUTION_ID}/aggregate_stats/").respond(HTTPStatus.NO_CONTENT)
+    completed_execution.get(f"executions/{EXECUTION_ID}/").respond(
+        json={**FAILED_EXECUTION_DETAIL, "status": "stopped", "duration": None}
+    )
+    completed_execution.get(f"executions/{EXECUTION_ID}/stats/").respond(HTTPStatus.NO_CONTENT)
+    completed_execution.get(f"executions/{EXECUTION_ID}/aggregate_stats/").respond(HTTPStatus.NO_CONTENT)
 
     result = await call_get_execution_report(server, {"execution": EXECUTION_ID})
 
