@@ -859,6 +859,11 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
             execution_id = await resolve_latest_execution_id(
                 api, project, step=step, only_mine=only_mine, statuses=ENDED_STATUSES
             )
+        elif step is not None:
+            raise ToolError(
+                f'step works only with execution="latest". Pass "latest" '
+                f"instead of {execution!r}, or leave the step out."
+            )
         else:
             execution_id = await resolve_execution_id(api, execution, project)
         with report_execution_not_found(execution, project_argument="project"):

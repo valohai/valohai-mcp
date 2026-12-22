@@ -559,6 +559,17 @@ async def test_report_of_latest_of_step(server: ASGIServer, valohai_api: respx.M
     assert result["execution"]["id"] == EXECUTION_ID
 
 
+async def test_report_refuses_step_without_latest(server: ASGIServer, valohai_api: respx.MockRouter):
+    """A step argument is only accepted together with "latest"."""
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        with pytest.raises(ToolError) as error:
+            # any request to the API would fail as unmocked
+            await client.call_tool("get_execution_report", {"execution": EXECUTION_ID, "step": "train"})
+
+    message = str(error.value)
+    assert "step" in message and "latest" in message, "Should say that step goes with latest"
+
+
 async def test_report_of_running_execution(server: ASGIServer, valohai_api: respx.MockRouter):
     valohai_api.get(f"executions/{EXECUTION_ID}/").respond(json=EXECUTION_DETAIL)
 
