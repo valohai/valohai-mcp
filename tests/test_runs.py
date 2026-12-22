@@ -613,6 +613,29 @@ async def test_report_averages_over_all_windows(server: ASGIServer, valohai_api:
     }
 
 
+async def test_report_peak_without_windows(server: ASGIServer, valohai_api: respx.MockRouter):
+    """A run shorter than one window has a peak but no averages."""
+    valohai_api.get(f"executions/{EXECUTION_ID}/").respond(json={**FAILED_EXECUTION_DETAIL, "status": "complete"})
+    valohai_api.get(f"executions/{EXECUTION_ID}/metadata/").respond(json=[])
+    valohai_api.get(f"executions/{EXECUTION_ID}/events/").respond(json=events_page([]))
+    valohai_api.get(f"executions/{EXECUTION_ID}/outputs/").respond(json=[])
+    peak = {"cpu_usage": 2.0, "num_cpus": 4, "memory_usage_kb": 786432, "memory_total_kb": 1048576}
+    valohai_api.get(f"executions/{EXECUTION_ID}/stats/").respond(
+        json={"stats": {"version": 2, "current": peak, "peak": peak}}
+    )
+    valohai_api.get(f"executions/{EXECUTION_ID}/aggregate_stats/").respond(HTTPStatus.NO_CONTENT)
+
+    result = await call_get_execution_report(server, {"execution": EXECUTION_ID})
+
+    assert result["usage"] == {
+        "cpu_cores": {"average": None, "peak": 2.0, "total": 4.0},
+        "memory_mib": {"average": None, "peak": 768.0, "total": 1024.0},
+        "gpus": None,
+        "gpu_memory_mib": None,
+        "hints": [],
+    }
+
+
 async def test_report_of_running_execution(server: ASGIServer, valohai_api: respx.MockRouter):
     valohai_api.get(f"executions/{EXECUTION_ID}/").respond(json=EXECUTION_DETAIL)
 

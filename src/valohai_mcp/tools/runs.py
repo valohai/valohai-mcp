@@ -396,7 +396,7 @@ class Timing(TypedDict):
 
 
 class ResourceUsageAverage(TypedDict):
-    average: float | None  # None when the readings have no value
+    average: float | None  # None when the readings have no value, or the run was shorter than one averaging window
     peak: float
     total: float | None  # None when Valohai doesn't know what the execution had
 
@@ -619,10 +619,10 @@ def usage_hints(resources: dict[str, ResourceUsageAverage | None], environment_h
 def summarize_usage(
     stats: JSONObject | None, aggregate_stats: JSONObject, environment_has_gpu: bool, completed: bool
 ) -> UsageSummary | None:
-    # the API answers 204 No Content, read as {}, when the execution has no stats
-    windows = aggregate_stats.get("aggregate_stats")
-    if stats is None or not windows:
+    if stats is None:
         return None
+    # the API answers 204 No Content, read as {}, for a run shorter than one window
+    windows = aggregate_stats.get("aggregate_stats", [])
     # the peak from stats/ covers every sample, while a window can miss the run's last seconds
     readings = stats["stats"]
     resources = describe_resources(
