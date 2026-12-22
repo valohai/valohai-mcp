@@ -492,7 +492,8 @@ async def resolve_reference(  # ruff: ignore[too-many-arguments]  # the run tool
 
     Args:
         execution: The run tool's execution argument.
-        project: The project's ID, owner/name, URL or name; None for any project.
+        project: The project's ID, owner/name, URL or name: needed for a counter, and with "latest", only its
+            executions count.
         step: The step's exact name, which "latest" must have; None for any step.
         only_mine: Whether "latest" counts only the current user's executions.
         statuses: The statuses "latest" can have; None for any status.
@@ -853,17 +854,17 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         printed, its CPU, memory and GPU use now and at peak (busy CPU cores, MiB, busy GPUs; each against what it
         has), and its newest log lines. Returns at once; it doesn't wait for the run.
 
-        To follow a run, call it again every so often (every 30 to 60 s suits most runs) with since_cursor set to
-        log.next_cursor: the log then has only the lines after those you have seen. If log.more is true, call again
-        right away. When finished is true and log.more is false, the run is over and its log read: call
-        get_execution_report for the summary.
+        To follow a run, call it again every so often (every 30 to 60 s suits most runs) with execution set to the
+        execution.id you got and since_cursor set to log.next_cursor: the log then has only the lines after those you
+        have seen. If log.more is true, call again right away. When finished is true and log.more is false, the run
+        is over and its log read: call get_execution_report for the summary.
 
         Args:
             execution: The execution's ID, URL or counter (#57 or 57, with project), or "latest": the newest
                 execution, in any status.
             project: The project's ID, owner/name, URL or name; needed for a counter. With "latest", only this
                 project's executions count.
-            since_cursor: The log.next_cursor of an earlier call on this execution, given by its execution.id.
+            since_cursor: The log.next_cursor of an earlier call on this execution.
             step: The step's name, as list_steps gives it. With "latest", only this step's executions count.
             only_mine: Whether "latest" counts only the current user's executions.
         """
