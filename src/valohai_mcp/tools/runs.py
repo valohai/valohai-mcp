@@ -863,10 +863,16 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
                 execution, in any status.
             project: The project's ID, owner/name, URL or name; needed for a counter. With "latest", only this
                 project's executions count.
-            since_cursor: The log.next_cursor of an earlier call on this execution.
+            since_cursor: The log.next_cursor of an earlier call on this execution, given by its execution.id.
             step: The step's name, as list_steps gives it. With "latest", only this step's executions count.
             only_mine: Whether "latest" counts only the current user's executions.
         """
+        # a cursor doesn't record its execution, so with "latest" it could be applied to a newer run's log
+        if execution == "latest" and since_cursor is not None:
+            raise ToolError(
+                "since_cursor works only with the execution's ID: pass the execution.id the first call returned, "
+                'not "latest".'
+            )
         api = get_request_api(settings)
         execution_id = await resolve_reference(api, execution, project, step=step, only_mine=only_mine, statuses=None)
         with report_execution_not_found(execution, project_argument="project"):
