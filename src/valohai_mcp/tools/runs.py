@@ -850,8 +850,9 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         Args:
             execution: The execution's ID, URL or counter (#57 or 57, with project), or "latest": the newest finished
                 execution.
-            project: The project's ID, owner/name, URL or name; needed for a counter, and narrows "latest" to it.
-            step: The step's name, as list_steps gives it; narrows "latest" to that step's executions.
+            project: The project's ID, owner/name, URL or name; needed for a counter. With "latest", only this
+                project's executions count.
+            step: The step's name, as list_steps gives it. With "latest", only this step's executions count.
             only_mine: Whether "latest" counts only the current user's executions.
         """
         api = get_request_api(settings)
