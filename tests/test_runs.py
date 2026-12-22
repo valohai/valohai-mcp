@@ -512,6 +512,24 @@ async def test_report_of_failed_execution(server: ASGIServer, valohai_api: respx
     }
 
 
+async def test_report_of_latest(server: ASGIServer, valohai_api: respx.MockRouter):
+    """`latest` is the newest finished execution: one still running has no report."""
+    running = {**EXECUTION_DETAIL, "id": "01a251c5-0b3e-7d21-9f6a-2c8e4b7d1a90", "counter": 4}
+    finished = FAILED_EXECUTION_DETAIL
+    valohai_api.get("executions/").respond(
+        json=page([{**execution, "project": PROJECT_ID, "creator_name": "alice"} for execution in (running, finished)])
+    )
+    valohai_api.get(f"executions/{EXECUTION_ID}/").respond(json=finished)
+    valohai_api.get(f"executions/{EXECUTION_ID}/metadata/").respond(json=[])
+    valohai_api.get(f"executions/{EXECUTION_ID}/aggregate_stats/").respond(HTTPStatus.NO_CONTENT)
+    valohai_api.get(f"executions/{EXECUTION_ID}/events/").respond(json=events_page([]))
+    valohai_api.get(f"executions/{EXECUTION_ID}/outputs/").respond(json=[])
+
+    result = await call_get_execution_report(server, {"execution": "latest"})
+
+    assert result["execution"]["id"] == EXECUTION_ID
+
+
 async def test_report_of_running_execution(server: ASGIServer, valohai_api: respx.MockRouter):
     valohai_api.get(f"executions/{EXECUTION_ID}/").respond(json=EXECUTION_DETAIL)
 

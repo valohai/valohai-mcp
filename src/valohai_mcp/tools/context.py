@@ -417,7 +417,8 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         tasks and pipelines; and the newest ended ones. References are #<counter> for executions, !<counter> for
         tasks and =<counter> for pipelines; ages are measured from as_of.
 
-        For more about executions, pass IDs from here to list_executions and get_execution_failure_details.
+        For more about executions, pass IDs from here to list_executions, get_execution_report (one finished
+        execution), and get_execution_failure_details.
 
         Args:
             project: The project's ID, owner/name, URL, or name.
