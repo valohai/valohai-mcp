@@ -50,6 +50,7 @@ ENVIRONMENTS = [
     {"slug": "aws-gpu", "name": "GPU", "is_default": False},
 ]
 EXECUTION_ID = "01a251c3-dfef-7b4e-54cd-c99560b1f3d5"
+OTHER_EXECUTION_ID = "01a251c5-0b3e-7d21-9f6a-2c8e4b7d1a90"
 CREATED_EXECUTION = {
     "id": EXECUTION_ID,
     "counter": 1,
@@ -436,6 +437,13 @@ def mock_report(valohai_api: respx.MockRouter, detail: dict) -> None:
     valohai_api.get(f"executions/{execution_id}/outputs/").respond(json=[])
 
 
+def mock_executions(valohai_api: respx.MockRouter, executions: list[dict]) -> None:
+    """The executions list, newest first, from executions' details: the list gives the project's ID and the creator."""
+    valohai_api.get("executions/").respond(
+        json=page([{**execution, "project": PROJECT_ID, "creator_name": "alice"} for execution in executions])
+    )
+
+
 async def test_report_of_failed_execution(server: ASGIServer, valohai_api: respx.MockRouter):
     valohai_api.get(f"executions/{EXECUTION_ID}/").respond(json=FAILED_EXECUTION_DETAIL)
     valohai_api.get(f"executions/{EXECUTION_ID}/metadata/").respond(
@@ -524,11 +532,9 @@ async def test_report_of_failed_execution(server: ASGIServer, valohai_api: respx
 
 async def test_report_of_latest(server: ASGIServer, valohai_api: respx.MockRouter):
     """`latest` is the newest finished execution: one still running has no report."""
-    running = {**EXECUTION_DETAIL, "id": "01a251c5-0b3e-7d21-9f6a-2c8e4b7d1a90", "counter": 4}
+    running = {**EXECUTION_DETAIL, "id": OTHER_EXECUTION_ID, "counter": 4}
     finished = FAILED_EXECUTION_DETAIL
-    valohai_api.get("executions/").respond(
-        json=page([{**execution, "project": PROJECT_ID, "creator_name": "alice"} for execution in (running, finished)])
-    )
+    mock_executions(valohai_api, [running, finished])
     mock_report(valohai_api, finished)
 
     result = await call_get_execution_report(server, {"execution": "latest"})
@@ -543,13 +549,9 @@ async def test_report_of_latest_of_step(server: ASGIServer, valohai_api: respx.M
     Verify that the match works even though the API's step filter matches by prefix.
     Our step, 'train', must not match another step called 'train-large'.
     """
-    other_step = {**FAILED_EXECUTION_DETAIL, "id": "01a251c5-0b3e-7d21-9f6a-2c8e4b7d1a90", "step": "train-large"}
+    other_step = {**FAILED_EXECUTION_DETAIL, "id": OTHER_EXECUTION_ID, "step": "train-large"}
     of_step = FAILED_EXECUTION_DETAIL
-    valohai_api.get("executions/").respond(
-        json=page([
-            {**execution, "project": PROJECT_ID, "creator_name": "alice"} for execution in (other_step, of_step)
-        ])
-    )
+    mock_executions(valohai_api, [other_step, of_step])
     # both can be reported on, so that a wrong pick shows in the result
     mock_report(valohai_api, other_step)
     mock_report(valohai_api, of_step)
@@ -591,9 +593,7 @@ async def test_report_of_latest_without_match(
     The model can act on it: run the step first when it has never finished, or give the execution explicitly when the
     search stopped before reaching it.
     """
-    valohai_api.get("executions/").respond(
-        json=page([{**execution, "project": PROJECT_ID, "creator_name": "alice"} for execution in listed])
-    )
+    mock_executions(valohai_api, listed)
 
     async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
         with pytest.raises(ToolError) as error:
