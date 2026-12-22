@@ -461,7 +461,7 @@ async def resolve_execution_id(api: ValohaiAPI, execution: str, project: str | N
 
 
 async def resolve_latest_execution_id(
-    api: ValohaiAPI, project: str | None, *, step: str | None, only_mine: bool, statuses: Collection[str]
+    api: ValohaiAPI, project: str | None, *, step: str | None, only_mine: bool, statuses: Collection[str] | None
 ) -> str:
     """
     How the API addresses the newest execution that matches.
@@ -470,7 +470,7 @@ async def resolve_latest_execution_id(
         project: The project's ID, owner/name, URL or name; None for any project.
         step: The step's exact name; None for any step.
         only_mine: Whether to count only the current user's executions.
-        statuses: The statuses the execution can have.
+        statuses: The statuses the execution can have; None for any status.
     """
     project_id = (await fetch_project(api, project))["id"] if project is not None else None
     creator = await fetch_current_user_id(api) if only_mine else None
@@ -814,7 +814,7 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
 
     @mcp.tool
     async def get_execution_status(
-        execution: str, project: str | None = None, since_cursor: str | None = None
+        execution: str, project: str | None = None, since_cursor: str | None = None, only_mine: bool = True
     ) -> ExecutionProgress:
         """
         Check how an execution is doing: its status, how long it has run, the latest value of each metric it
@@ -827,12 +827,20 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         get_execution_report for the summary.
 
         Args:
-            execution: The execution's ID, URL or counter (#57 or 57, with project).
-            project: The project's ID, owner/name, URL or name; needed for a counter.
+            execution: The execution's ID, URL or counter (#57 or 57, with project), or "latest": the newest
+                execution, in any status.
+            project: The project's ID, owner/name, URL or name; needed for a counter. With "latest", only this
+                project's executions count.
             since_cursor: The log.next_cursor of an earlier call on this execution.
+            only_mine: Whether "latest" counts only the current user's executions.
         """
         api = get_request_api(settings)
-        execution_id = await resolve_execution_id(api, execution, project)
+        if execution == "latest":
+            execution_id = await resolve_latest_execution_id(
+                api, project, step=None, only_mine=only_mine, statuses=None
+            )
+        else:
+            execution_id = await resolve_execution_id(api, execution, project)
         with report_execution_not_found(execution, project_argument="project"):
             return await fetch_status(api, execution_id, since_cursor)
 

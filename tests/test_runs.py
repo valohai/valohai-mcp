@@ -384,6 +384,18 @@ async def test_execution_status(server: ASGIServer, valohai_api: respx.MockRoute
     }
 
 
+async def test_status_of_latest(server: ASGIServer, valohai_api: respx.MockRouter):
+    """`latest` is the newest execution in any status, such as one still running."""
+    mock_executions(valohai_api, [EXECUTION_DETAIL])
+    valohai_api.get(f"executions/{EXECUTION_ID}/").respond(json=EXECUTION_DETAIL)
+    valohai_api.get(f"executions/{EXECUTION_ID}/stats/").respond(HTTPStatus.NO_CONTENT)
+    valohai_api.get(f"executions/{EXECUTION_ID}/events/").respond(json=events_page([]))
+
+    result = await call_get_execution_status(server, {"execution": "latest"})
+
+    assert result["execution"]["id"] == EXECUTION_ID
+
+
 async def test_queued_execution_status(server: ASGIServer, valohai_api: respx.MockRouter):
     """Before it runs, an execution has no metadata, stats or log."""
     queued = {**EXECUTION_DETAIL, "status": "queued", "duration": None, "cumulative_metadata": None}
