@@ -426,6 +426,16 @@ async def call_get_execution_report(server: ASGIServer, arguments: dict) -> dict
     return result.structured_content
 
 
+def mock_report(valohai_api: respx.MockRouter, detail: dict) -> None:
+    """The report's requests for the execution in `detail`, with no metrics, usage, log lines or outputs."""
+    execution_id = detail["id"]
+    valohai_api.get(f"executions/{execution_id}/").respond(json=detail)
+    valohai_api.get(f"executions/{execution_id}/metadata/").respond(json=[])
+    valohai_api.get(f"executions/{execution_id}/aggregate_stats/").respond(HTTPStatus.NO_CONTENT)
+    valohai_api.get(f"executions/{execution_id}/events/").respond(json=events_page([]))
+    valohai_api.get(f"executions/{execution_id}/outputs/").respond(json=[])
+
+
 async def test_report_of_failed_execution(server: ASGIServer, valohai_api: respx.MockRouter):
     valohai_api.get(f"executions/{EXECUTION_ID}/").respond(json=FAILED_EXECUTION_DETAIL)
     valohai_api.get(f"executions/{EXECUTION_ID}/metadata/").respond(
@@ -519,11 +529,7 @@ async def test_report_of_latest(server: ASGIServer, valohai_api: respx.MockRoute
     valohai_api.get("executions/").respond(
         json=page([{**execution, "project": PROJECT_ID, "creator_name": "alice"} for execution in (running, finished)])
     )
-    valohai_api.get(f"executions/{EXECUTION_ID}/").respond(json=finished)
-    valohai_api.get(f"executions/{EXECUTION_ID}/metadata/").respond(json=[])
-    valohai_api.get(f"executions/{EXECUTION_ID}/aggregate_stats/").respond(HTTPStatus.NO_CONTENT)
-    valohai_api.get(f"executions/{EXECUTION_ID}/events/").respond(json=events_page([]))
-    valohai_api.get(f"executions/{EXECUTION_ID}/outputs/").respond(json=[])
+    mock_report(valohai_api, finished)
 
     result = await call_get_execution_report(server, {"execution": "latest"})
 
@@ -545,12 +551,8 @@ async def test_report_of_latest_of_step(server: ASGIServer, valohai_api: respx.M
         ])
     )
     # both can be reported on, so that a wrong pick shows in the result
-    for execution in (other_step, of_step):
-        valohai_api.get(f"executions/{execution['id']}/").respond(json=execution)
-        valohai_api.get(f"executions/{execution['id']}/metadata/").respond(json=[])
-        valohai_api.get(f"executions/{execution['id']}/aggregate_stats/").respond(HTTPStatus.NO_CONTENT)
-        valohai_api.get(f"executions/{execution['id']}/events/").respond(json=events_page([]))
-        valohai_api.get(f"executions/{execution['id']}/outputs/").respond(json=[])
+    mock_report(valohai_api, other_step)
+    mock_report(valohai_api, of_step)
 
     result = await call_get_execution_report(server, {"execution": "latest", "step": "train"})
 
