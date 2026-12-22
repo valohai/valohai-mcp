@@ -842,7 +842,11 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
 
     @mcp.tool
     async def get_execution_status(
-        execution: str, project: str | None = None, since_cursor: str | None = None, only_mine: bool = True
+        execution: str,
+        project: str | None = None,
+        since_cursor: str | None = None,
+        step: str | None = None,
+        only_mine: bool = True,
     ) -> ExecutionProgress:
         """
         Check how an execution is doing: its status, how long it has run, the latest value of each metric it
@@ -860,10 +864,11 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
             project: The project's ID, owner/name, URL or name; needed for a counter. With "latest", only this
                 project's executions count.
             since_cursor: The log.next_cursor of an earlier call on this execution.
+            step: The step's name, as list_steps gives it. With "latest", only this step's executions count.
             only_mine: Whether "latest" counts only the current user's executions.
         """
         api = get_request_api(settings)
-        execution_id = await resolve_reference(api, execution, project, step=None, only_mine=only_mine, statuses=None)
+        execution_id = await resolve_reference(api, execution, project, step=step, only_mine=only_mine, statuses=None)
         with report_execution_not_found(execution, project_argument="project"):
             return await fetch_status(api, execution_id, since_cursor)
 

@@ -396,6 +396,22 @@ async def test_status_of_latest(server: ASGIServer, valohai_api: respx.MockRoute
     assert result["execution"]["id"] == EXECUTION_ID
 
 
+async def test_status_of_latest_of_step(server: ASGIServer, valohai_api: respx.MockRouter):
+    """The step matches exactly, as in the report: train doesn't match train-large."""
+    other_step = {**EXECUTION_DETAIL, "id": OTHER_EXECUTION_ID, "step": "train-large"}
+    of_step = EXECUTION_DETAIL
+    mock_executions(valohai_api, [other_step, of_step])
+    # both can be read, so that a wrong pick shows in the result
+    for execution in (other_step, of_step):
+        valohai_api.get(f"executions/{execution['id']}/").respond(json=execution)
+        valohai_api.get(f"executions/{execution['id']}/stats/").respond(HTTPStatus.NO_CONTENT)
+        valohai_api.get(f"executions/{execution['id']}/events/").respond(json=events_page([]))
+
+    result = await call_get_execution_status(server, {"execution": "latest", "step": "train"})
+
+    assert result["execution"]["id"] == EXECUTION_ID
+
+
 async def test_queued_execution_status(server: ASGIServer, valohai_api: respx.MockRouter):
     """Before it runs, an execution has no metadata, stats or log."""
     queued = {**EXECUTION_DETAIL, "status": "queued", "duration": None, "cumulative_metadata": None}
