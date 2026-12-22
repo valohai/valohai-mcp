@@ -570,6 +570,39 @@ async def test_report_refuses_step_without_latest(server: ASGIServer, valohai_ap
     assert "step" in message and "latest" in message, "Should say that step goes with latest"
 
 
+@pytest.mark.parametrize(
+    ("listed", "expected"),
+    [
+        pytest.param([], ['"train"'], id="none at all"),
+        # three full pages of another step's runs: the search stops there
+        pytest.param(
+            [{**FAILED_EXECUTION_DETAIL, "step": "evaluate"}] * 20,
+            ['"train"', "60", "explicitly"],
+            id="none among those searched",
+        ),
+    ],
+)
+async def test_report_of_latest_without_match(
+    server: ASGIServer, valohai_api: respx.MockRouter, listed: list[dict], expected: list[str]
+):
+    """
+    When no finished execution of the step is found, the error names the step and how far the search went.
+
+    The model can act on it: run the step first when it has never finished, or give the execution explicitly when the
+    search stopped before reaching it.
+    """
+    valohai_api.get("executions/").respond(
+        json=page([{**execution, "project": PROJECT_ID, "creator_name": "alice"} for execution in listed])
+    )
+
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        with pytest.raises(ToolError) as error:
+            await client.call_tool("get_execution_report", {"execution": "latest", "step": "train"})
+
+    message = str(error.value)
+    assert all(part in message for part in expected), message
+
+
 async def test_report_of_running_execution(server: ASGIServer, valohai_api: respx.MockRouter):
     valohai_api.get(f"executions/{EXECUTION_ID}/").respond(json=EXECUTION_DETAIL)
 
