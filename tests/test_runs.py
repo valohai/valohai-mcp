@@ -569,6 +569,52 @@ async def test_report_peak_from_stats(server: ASGIServer, valohai_api: respx.Moc
     }
 
 
+async def test_report_averages_over_all_windows(server: ASGIServer, valohai_api: respx.MockRouter):
+    """A window has only the readings it had samples for, such as GPU readings that start after the container."""
+    valohai_api.get(f"executions/{EXECUTION_ID}/").respond(json={**FAILED_EXECUTION_DETAIL, "status": "complete"})
+    valohai_api.get(f"executions/{EXECUTION_ID}/metadata/").respond(json=[])
+    valohai_api.get(f"executions/{EXECUTION_ID}/events/").respond(json=events_page([]))
+    valohai_api.get(f"executions/{EXECUTION_ID}/outputs/").respond(json=[])
+    peak = {
+        "cpu_usage": 2.0,
+        "num_cpus": 4,
+        "memory_usage_kb": 786432,
+        "memory_total_kb": 1048576,
+        "gpu_usage": 0.9,
+        "num_gpus": 1,
+        "gpu_memory_usage_kb": 5242880,
+        "gpu_memory_total_kb": 8388608,
+    }
+    valohai_api.get(f"executions/{EXECUTION_ID}/stats/").respond(
+        json={"stats": {"version": 2, "current": peak, "peak": peak}}
+    )
+    windows = [
+        {"n_entries": 3, "avg": {"cpu_usage": 1.0, "memory_usage_kb": 262144}},
+        {
+            "n_entries": 1,
+            "avg": {
+                "cpu_usage": 2.0,
+                "memory_usage_kb": 786432,
+                "gpu_usage": 0.85,
+                "gpu_memory_usage_kb": 5028061,
+            },
+        },
+    ]
+    valohai_api.get(f"executions/{EXECUTION_ID}/aggregate_stats/").respond(json={"aggregate_stats": windows})
+
+    result = await call_get_execution_report(server, {"execution": EXECUTION_ID})
+
+    usage = result["usage"]
+    usage.pop("hints")
+    assert usage == {
+        # weighted by the windows' sample counts: (3 * 1.0 + 1 * 2.0) / 4
+        "cpu_cores": {"average": 1.25, "peak": 2.0, "total": 4.0},
+        "memory_mib": {"average": 384.0, "peak": 768.0, "total": 1024.0},
+        "gpus": {"average": 0.85, "peak": 0.9, "total": 1.0},
+        "gpu_memory_mib": {"average": 4910.2, "peak": 5120.0, "total": 8192.0},
+    }
+
+
 async def test_report_of_running_execution(server: ASGIServer, valohai_api: respx.MockRouter):
     valohai_api.get(f"executions/{EXECUTION_ID}/").respond(json=EXECUTION_DETAIL)
 

@@ -568,11 +568,20 @@ async def fetch_status(api: ValohaiAPI, execution_id: str, since_cursor: str | N
     }
 
 
+def averaged_keys(windows: list[JSONObject]) -> set[str]:
+    """Each reading's name in the windows' averages."""
+    return {
+        key
+        for window in windows
+        for key in window["avg"]
+    }  # fmt: skip
+
+
 def average_readings(windows: list[JSONObject]) -> JSONObject:
     """The average use of each resource over aggregate stats windows, weighted by their sample counts."""
     weights = [w.get("n_entries") or 1 for w in windows]  # left out by older workers
     average: JSONObject = {}
-    for key in windows[0]["avg"]:
+    for key in averaged_keys(windows):
         if key.startswith("num_") or key.endswith("_total_kb"):
             continue
         values = [(w["avg"][key], weight) for w, weight in zip(windows, weights, strict=True) if key in w["avg"]]
