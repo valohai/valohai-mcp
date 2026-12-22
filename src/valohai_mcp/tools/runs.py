@@ -456,7 +456,7 @@ async def resolve_execution_id(api: ValohaiAPI, execution: str, project: str | N
                 "or give the execution's ID or URL instead."
             )
         project_id = (await fetch_project(api, project))["id"]
-    return api_execution_id(execution, project_id)
+    return api_execution_id(execution, project_id, project_argument="project")
 
 
 async def resolve_latest_execution_id(

@@ -246,8 +246,11 @@ def datum_id_from_reference(reference: str) -> str:
         ) from None
 
 
-def execution_id_from_reference(reference: str) -> str:
-    """The execution ID in an execution's ID or URL (…/execution/<id>/)."""
+def execution_id_from_reference(reference: str, *, project_argument: str = "project_id") -> str:
+    """The execution ID in an execution's ID or URL (…/execution/<id>/).
+
+    `project_argument` is the name of the tool's argument that a counter needs, for the hint.
+    """
     if "/execution/" in reference:
         # the path only: the web app's tabs are URL fragments (#log)
         return urlsplit(reference).path.split("/execution/")[1].strip("/")
@@ -256,7 +259,7 @@ def execution_id_from_reference(reference: str) -> str:
     except ValueError:
         raise ToolError(
             f"{reference!r} doesn't refer to an execution. Give the execution's ID, its URL, or its counter "
-            "(#57) with project_id."
+            f"(#57) with {project_argument}."
         ) from None
     return reference
 
@@ -267,14 +270,15 @@ def counter_from_reference(reference: str) -> int | None:
     return int(counter) if counter.isdigit() else None
 
 
-def api_execution_id(reference: str, project_id: str | None) -> str:
+def api_execution_id(reference: str, project_id: str | None, *, project_argument: str = "project_id") -> str:
     """How the API addresses the execution that an ID, URL or counter (#57 or 57, in project_id) refers to.
 
-    The API takes <project ID>:<counter> wherever it takes an execution's ID.
+    The API takes <project ID>:<counter> wherever it takes an execution's ID. `project_argument` is the name of the
+    tool's argument that a counter needs, for the hint.
     """
     counter = counter_from_reference(reference)
     if counter is None:
-        return execution_id_from_reference(reference)
+        return execution_id_from_reference(reference, project_argument=project_argument)
     if project_id is None:
         raise ToolError(
             f"Execution {reference} is a counter, and counters are numbered per project: pass the project's ID as "

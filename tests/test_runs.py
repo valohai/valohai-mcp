@@ -576,6 +576,18 @@ async def test_read_unknown_execution(
     )
 
 
+async def test_stop_refuses_latest(server: ASGIServer, valohai_api: respx.MockRouter):
+    """An execution to stop must be the one the user confirmed, not whichever is newest when the call comes."""
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        with pytest.raises(ToolError) as error:
+            # any request to the API would fail as unmocked
+            await client.call_tool("stop_execution", {"execution": "latest"})
+
+    message = str(error.value)
+    assert all(part in message for part in ["latest", "ID", "URL", "counter"]), "Should ask for another reference"
+    assert "project" in message and "project_id" not in message, "Should name the run tools' project argument"
+
+
 async def call_stop_execution(server: ASGIServer, arguments: dict) -> dict:
     async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
         result = await client.call_tool("stop_execution", arguments)
