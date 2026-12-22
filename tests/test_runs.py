@@ -636,6 +636,20 @@ async def test_report_peak_without_windows(server: ASGIServer, valohai_api: resp
     }
 
 
+async def test_report_without_stats(server: ASGIServer, valohai_api: respx.MockRouter):
+    """An execution stopped before it ran, or run by a worker that records no stats, has no usage."""
+    valohai_api.get(f"executions/{EXECUTION_ID}/").respond(json={**FAILED_EXECUTION_DETAIL, "status": "complete"})
+    valohai_api.get(f"executions/{EXECUTION_ID}/metadata/").respond(json=[])
+    valohai_api.get(f"executions/{EXECUTION_ID}/events/").respond(json=events_page([]))
+    valohai_api.get(f"executions/{EXECUTION_ID}/outputs/").respond(json=[])
+    valohai_api.get(f"executions/{EXECUTION_ID}/stats/").respond(HTTPStatus.NO_CONTENT)
+    valohai_api.get(f"executions/{EXECUTION_ID}/aggregate_stats/").respond(HTTPStatus.NO_CONTENT)
+
+    result = await call_get_execution_report(server, {"execution": EXECUTION_ID})
+
+    assert result["usage"] is None
+
+
 async def test_report_of_running_execution(server: ASGIServer, valohai_api: respx.MockRouter):
     valohai_api.get(f"executions/{EXECUTION_ID}/").respond(json=EXECUTION_DETAIL)
 
