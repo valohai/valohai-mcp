@@ -408,7 +408,7 @@ class UsageSummary(TypedDict):
     memory_mib: ResourceUsageAverage | None
     gpus: ResourceUsageAverage | None  # busy GPUs; only with one GPU
     gpu_memory_mib: ResourceUsageAverage | None
-    hints: list[str]  # clear under-use, such as a GPU that was mostly idle
+    hints: list[str]  # clear under-use, such as a GPU that was mostly idle; only for a completed execution
 
 
 class Output(TypedDict):
@@ -617,7 +617,7 @@ def usage_hints(resources: dict[str, ResourceUsageAverage | None], environment_h
 
 
 def summarize_usage(
-    stats: JSONObject | None, aggregate_stats: JSONObject, environment_has_gpu: bool
+    stats: JSONObject | None, aggregate_stats: JSONObject, environment_has_gpu: bool, completed: bool
 ) -> UsageSummary | None:
     # the API answers 204 No Content, read as {}, when the execution has no stats
     windows = aggregate_stats.get("aggregate_stats")
@@ -628,7 +628,9 @@ def summarize_usage(
     resources = describe_resources(
         readings["version"], {"average": average_readings(windows), "peak": readings["peak"]}
     )
-    return {**resources, "hints": usage_hints(resources, environment_has_gpu)}
+    # a run that failed or was stopped may have used little because it didn't do the work
+    hints = usage_hints(resources, environment_has_gpu) if completed else []
+    return {**resources, "hints": hints}
 
 
 def seconds_between(start: str, end: str | None) -> float | None:
@@ -693,7 +695,9 @@ async def fetch_report(api: ValohaiAPI, execution_id: str) -> ExecutionReport:
         "metrics": metrics,
         "metrics_left_out": metrics_left_out,
         "metrics_omitted": metrics_omitted,
-        "usage": summarize_usage(stats, aggregate_stats, detail["environment"]["has_gpu"]),
+        "usage": summarize_usage(
+            stats, aggregate_stats, detail["environment"]["has_gpu"], completed=detail["status"] == "complete"
+        ),
         # the outputs endpoint isn't paginated: it gives a list
         "outputs": [summarize_output(o) for o in outputs[:MAX_REPORT_OUTPUTS]],
         "outputs_total": len(outputs),
@@ -829,7 +833,7 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         step, environment, parameters, inputs), the outcome (for a failure, the last stderr and status lines),
         timing (queued, run and total time), price, each metric's final, min and max value, average and peak CPU,
         memory and GPU use (busy CPU cores, MiB, busy GPUs; each against what it had; the peak over the whole run)
-        with hints of clear under-use,
+        with hints of clear under-use for a completed execution,
         and the output files with their datum URLs.
 
         For an execution that hasn't finished, it fails with NOT_FINISHED: follow it with get_execution_status.

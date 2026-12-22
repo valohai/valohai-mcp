@@ -504,10 +504,8 @@ async def test_report_of_failed_execution(server: ASGIServer, valohai_api: respx
             "memory_mib": {"average": 448.0, "peak": 768.0, "total": 1024.0},
             "gpus": {"average": 0.04, "peak": 0.3, "total": 1.0},
             "gpu_memory_mib": None,
-            "hints": [
-                "The GPU was used 4.0 % on average: a CPU environment may do, at lower cost, or the code may not use "
-                "the GPU.",
-            ],
+            # the GPU's low average may only mean the run failed early, not that it needs no GPU
+            "hints": [],
         },
         "outputs": [
             {"name": "model.pt", "size_bytes": 1024, "datum_url": "datum://019a…", "url": "s3://acme/model.pt"}
