@@ -16,13 +16,15 @@ def init_sentry(settings: Settings) -> None:
         return
     try:
         import sentry_sdk  # ruff: ignore[import-outside-top-level]  # an optional dependency
-        from sentry_sdk.integrations.logging import LoggingIntegration  # ruff: ignore[import-outside-top-level]
+        from sentry_sdk.integrations.logging import LoggingIntegration, ignore_logger_for_events  # ruff: ignore[import-outside-top-level]
         from sentry_sdk.integrations.mcp import MCPIntegration  # ruff: ignore[import-outside-top-level]
     except ImportError as e:
         raise RuntimeError(
             "VALOHAI_MCP_SENTRY_DSN is set, but the Sentry SDK isn't installed. Install valohai-mcp[sentry].",
         ) from e
 
+    # access log lines have the client's IP address, and would be sent as breadcrumbs
+    ignore_logger_for_events("uvicorn.access")
     sentry_sdk.init(
         dsn=settings.sentry_dsn,
         release=f"valohai-mcp@{version('valohai-mcp')}",
