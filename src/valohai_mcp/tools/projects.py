@@ -10,7 +10,8 @@ from valohai_mcp.auth import get_request_api
 from valohai_mcp.settings import Settings
 from valohai_mcp.tools.context import bounded, fetch_project, project_name
 
-#: Repositories are matched to a remote URL among this many of those the user can access.
+#: At most this many repositories are compared to a remote URL: those the API's `url` filter returns, or any the user
+#: can access on Valohai versions without the filter.
 MAX_SCANNED_REPOSITORIES = 500
 #: A project name is looked for among this many of the user's projects.
 MAX_SCANNED_PROJECTS = 500
@@ -74,9 +75,10 @@ def summarize_project(project: JSONObject, repositories: list[str]) -> ProjectMa
 async def match_by_remote(api: ValohaiAPI, git_remote_url: str) -> tuple[dict[str, ProjectMatch], bool]:
     """The projects with a repository at `git_remote_url`, by ID, and whether the search was truncated."""
     wanted = normalize_git_url(git_remote_url)
-    page = await api.get("repositories/", {"limit": MAX_SCANNED_REPOSITORIES})
+    page = await api.get("repositories/", {"url": git_remote_url, "limit": MAX_SCANNED_REPOSITORIES})
     matches: dict[str, ProjectMatch] = {}
     for repository in page["results"]:
+        # Valohai versions without the `url` filter return other repositories too
         if normalize_git_url(repository["url"]) != wanted:
             continue
         project = repository["project"]
