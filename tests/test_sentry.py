@@ -1,6 +1,8 @@
+import logging
 from collections.abc import Iterator
 from dataclasses import replace
 
+import httpx
 import pytest
 import respx
 import sentry_sdk
@@ -51,13 +53,18 @@ async def test_only_crashes_are_reported(
     server: ASGIServer,
     valohai_api: respx.MockRouter,
 ):
+    def crash(request: httpx.Request) -> httpx.Response:
+        # uvicorn's access log, which the test server doesn't have, has the client's IP address
+        logging.getLogger("uvicorn.access").warning("203.0.113.77:0 - POST /mcp")
+        return httpx.Response(200, json={"unexpected": "secret-data"})
+
     executions = valohai_api.get("executions/")
     async with server.client(auth=VALID_TOKEN) as client, server.http_client() as http_client:
         await http_client.get("/health")
         executions.respond(404, json={"message": "Not found."})
         with pytest.raises(ToolError):
             await client.call_tool("list_executions", {"step": "secret-step"})
-        executions.respond(json={"unexpected": "secret-data"})
+        executions.mock(side_effect=crash)
         with pytest.raises(ToolError):
             await client.call_tool("list_executions", {"step": "secret-step"})
     sentry_sdk.flush()
@@ -65,7 +72,7 @@ async def test_only_crashes_are_reported(
     assert [event["exception"]["values"][-1]["type"] for event in sentry.events] == ["KeyError"]
     sent = b"".join(envelope.serialize() for envelope in sentry.envelopes).decode()
     assert "tools/call list_executions" in sent  # traced
-    for unwanted in (VALID_TOKEN, "alice", "secret-step", "secret-data", "/health"):
+    for unwanted in (VALID_TOKEN, "alice", "secret-step", "secret-data", "/health", "203.0.113.77"):
         assert unwanted not in sent
     assert "sentry-trace" not in executions.calls.last.request.headers
 
