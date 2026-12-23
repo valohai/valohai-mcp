@@ -36,6 +36,7 @@ def page(results: list[dict], *, more: bool = False) -> dict:
         "ssh://git@github.com:22/acme/churn.git",
         "https://github.com/acme/churn",
         "https://user@GitHub.com/acme/churn.git/",
+        "https://github.com/acme/churn.GIT",
     ],
 )
 def test_normalize_git_url(url: str):

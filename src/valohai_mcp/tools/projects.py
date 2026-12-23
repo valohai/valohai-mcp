@@ -48,7 +48,7 @@ def normalize_git_url(url: str) -> str:
     of one repository are equal: git@github.com:acme/churn.git and https://github.com/acme/churn give
     github.com/acme/churn.
     """
-    url = url.strip()
+    url = url.strip().lower()
     if "://" in url:
         parts = urlsplit(url)
         host, path = parts.hostname or "", parts.path
@@ -59,7 +59,7 @@ def normalize_git_url(url: str) -> str:
     else:
         host, path = "", url
     path = path.strip("/").removesuffix(".git").strip("/")
-    return f"{host}/{path}".lower()
+    return f"{host}/{path}"
 
 
 def summarize_project(project: JSONObject, repositories: list[str]) -> ProjectMatch:
