@@ -36,6 +36,7 @@ def page(results: list[dict], *, more: bool = False) -> dict:
         "ssh://git@github.com:22/acme/churn.git",
         "https://github.com/acme/churn",
         "https://user@GitHub.com/acme/churn.git/",
+        "https://github.com/acme/churn.GIT",
     ],
 )
 def test_normalize_git_url(url: str):
@@ -43,11 +44,15 @@ def test_normalize_git_url(url: str):
 
 
 async def test_find_project_by_remote(server: ASGIServer, valohai_api: respx.MockRouter):
-    """SSH and HTTPS remotes of one repository match, and every matching project is listed."""
-    valohai_api.get("repositories/").respond(json=page(REPOSITORIES))
+    """
+    SSH and HTTPS remotes of one repository match, and every matching project is listed. The remote is sent as the
+    `url` filter, and the URLs are compared here too, for Valohai versions that ignore the filter.
+    """
+    remote = "https://github.com/acme/churn.git"
+    valohai_api.get("repositories/", params__contains={"url": remote}).respond(json=page(REPOSITORIES))
 
     async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
-        result = await client.call_tool("find_project", {"git_remote_url": "https://github.com/acme/churn.git"})
+        result = await client.call_tool("find_project", {"git_remote_url": remote})
 
     assert result.structured_content == {
         "matches": [
