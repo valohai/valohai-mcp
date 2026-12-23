@@ -54,13 +54,29 @@ Anything that can reach the server's port acts as the token's user, except web p
 
 ### Configuration
 
-| Variable                 | Default                   | Meaning                                                                  |
-| ------------------------ | ------------------------- | ------------------------------------------------------------------------ |
-| `VALOHAI_HOST`           | `https://app.valohai.com` | The Valohai installation. It must equal that installation's OIDC issuer. |
-| `VALOHAI_TOKEN`          | none (OAuth mode)         | Token mode: every API call uses this token, and clients don't sign in    |
-| `VALOHAI_MCP_HOST`       | `localhost`               | Address to listen on                                                     |
-| `VALOHAI_MCP_PORT`       | `8765`                    | Port to listen on                                                        |
-| `VALOHAI_MCP_PUBLIC_URL` | `http://{host}:{port}`    | The URL that MCP clients use to reach this server                        |
+| Variable                                | Default                   | Meaning                                                                  |
+| --------------------------------------- | ------------------------- | ------------------------------------------------------------------------ |
+| `VALOHAI_HOST`                          | `https://app.valohai.com` | The Valohai installation. It must equal that installation's OIDC issuer. |
+| `VALOHAI_TOKEN`                         | none (OAuth mode)         | Token mode: every API call uses this token, and clients don't sign in    |
+| `VALOHAI_MCP_HOST`                      | `localhost`               | Address to listen on                                                     |
+| `VALOHAI_MCP_PORT`                      | `8765`                    | Port to listen on                                                        |
+| `VALOHAI_MCP_PUBLIC_URL`                | `http://{host}:{port}`    | The URL that MCP clients use to reach this server                        |
+| `VALOHAI_MCP_SENTRY_DSN`                | none (off)                | Report crashes to this Sentry project; see [Sentry](#sentry)             |
+| `VALOHAI_MCP_SENTRY_TRACES_SAMPLE_RATE` | `0` (off)                 | The share of requests to trace in Sentry, from 0 to 1                    |
+| `VALOHAI_MCP_SENTRY_TRACE_PROPAGATION`  | `false`                   | `true`: send Sentry's tracing headers to Valohai, to join traces there   |
+| `VALOHAI_MCP_SENTRY_USER_INFO`          | `false`                   | `true`: tell Sentry the user's Valohai username and IP address           |
+
+### Sentry
+
+The server can report its crashes to [Sentry](https://sentry.io). Install the `sentry` extra and set the DSN:
+
+```sh
+VALOHAI_MCP_SENTRY_DSN=https://…@….ingest.sentry.io/… uv run --extra sentry valohai-mcp
+```
+
+`SENTRY_ENVIRONMENT` names the environment (by default `production`).
+Errors that a tool returns on purpose, such as "execution not found", aren't reported.
+Request headers and bodies, tool arguments and results, and local variables aren't collected.
 
 ### Health check
 
