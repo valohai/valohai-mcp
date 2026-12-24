@@ -50,6 +50,7 @@ ENVIRONMENTS = [
     {"slug": "aws-gpu", "name": "GPU", "is_default": False},
 ]
 EXECUTION_ID = "01a251c3-dfef-7b4e-54cd-c99560b1f3d5"
+OTHER_EXECUTION_ID = "01a251c5-0b3e-7d21-9f6a-2c8e4b7d1a90"
 CREATED_EXECUTION = {
     "id": EXECUTION_ID,
     "counter": 1,
@@ -426,6 +427,23 @@ async def call_get_execution_report(server: ASGIServer, arguments: dict) -> dict
     return result.structured_content
 
 
+def mock_report(valohai_api: respx.MockRouter, detail: dict) -> None:
+    """The report's requests for the execution in `detail`, with no metrics, usage, log lines or outputs."""
+    execution_id = detail["id"]
+    valohai_api.get(f"executions/{execution_id}/").respond(json=detail)
+    valohai_api.get(f"executions/{execution_id}/metadata/").respond(json=[])
+    valohai_api.get(f"executions/{execution_id}/aggregate_stats/").respond(HTTPStatus.NO_CONTENT)
+    valohai_api.get(f"executions/{execution_id}/events/").respond(json=events_page([]))
+    valohai_api.get(f"executions/{execution_id}/outputs/").respond(json=[])
+
+
+def mock_executions(valohai_api: respx.MockRouter, executions: list[dict]) -> None:
+    """The executions list, newest first, from executions' details: the list gives the project's ID and the creator."""
+    valohai_api.get("executions/").respond(
+        json=page([{**execution, "project": PROJECT_ID, "creator_name": "alice"} for execution in executions])
+    )
+
+
 async def test_report_of_failed_execution(server: ASGIServer, valohai_api: respx.MockRouter):
     valohai_api.get(f"executions/{EXECUTION_ID}/").respond(json=FAILED_EXECUTION_DETAIL)
     valohai_api.get(f"executions/{EXECUTION_ID}/metadata/").respond(
@@ -512,6 +530,79 @@ async def test_report_of_failed_execution(server: ASGIServer, valohai_api: respx
     }
 
 
+async def test_report_of_latest(server: ASGIServer, valohai_api: respx.MockRouter):
+    """`latest` is the newest finished execution: one still running has no report."""
+    running = {**EXECUTION_DETAIL, "id": OTHER_EXECUTION_ID, "counter": 4}
+    finished = FAILED_EXECUTION_DETAIL
+    mock_executions(valohai_api, [running, finished])
+    mock_report(valohai_api, finished)
+
+    result = await call_get_execution_report(server, {"execution": "latest"})
+
+    assert result["execution"]["id"] == EXECUTION_ID
+
+
+async def test_report_of_latest_of_step(server: ASGIServer, valohai_api: respx.MockRouter):
+    """
+    The step matches exactly
+
+    Verify that the match works even though the API's step filter matches by prefix.
+    Our step, 'train', must not match another step called 'train-large'.
+    """
+    other_step = {**FAILED_EXECUTION_DETAIL, "id": OTHER_EXECUTION_ID, "step": "train-large"}
+    of_step = FAILED_EXECUTION_DETAIL
+    mock_executions(valohai_api, [other_step, of_step])
+    # both can be reported on, so that a wrong pick shows in the result
+    mock_report(valohai_api, other_step)
+    mock_report(valohai_api, of_step)
+
+    result = await call_get_execution_report(server, {"execution": "latest", "step": "train"})
+
+    assert result["execution"]["id"] == EXECUTION_ID
+
+
+async def test_report_refuses_step_without_latest(server: ASGIServer, valohai_api: respx.MockRouter):
+    """A step argument is only accepted together with "latest"."""
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        with pytest.raises(ToolError) as error:
+            # any request to the API would fail as unmocked
+            await client.call_tool("get_execution_report", {"execution": EXECUTION_ID, "step": "train"})
+
+    message = str(error.value)
+    assert "step" in message and "latest" in message, "Should say that step goes with latest"
+
+
+@pytest.mark.parametrize(
+    ("listed", "expected"),
+    [
+        pytest.param([], ['"train"'], id="none at all"),
+        # three full pages of another step's runs: the search stops there
+        pytest.param(
+            [{**FAILED_EXECUTION_DETAIL, "step": "evaluate"}] * 20,
+            ['"train"', "60", "explicitly"],
+            id="none among those searched",
+        ),
+    ],
+)
+async def test_report_of_latest_without_match(
+    server: ASGIServer, valohai_api: respx.MockRouter, listed: list[dict], expected: list[str]
+):
+    """
+    When no finished execution of the step is found, the error names the step and how far the search went.
+
+    The model can act on it: run the step first when it has never finished, or give the execution explicitly when the
+    search stopped before reaching it.
+    """
+    mock_executions(valohai_api, listed)
+
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        with pytest.raises(ToolError) as error:
+            await client.call_tool("get_execution_report", {"execution": "latest", "step": "train"})
+
+    message = str(error.value)
+    assert all(part in message for part in expected), message
+
+
 async def test_report_of_running_execution(server: ASGIServer, valohai_api: respx.MockRouter):
     valohai_api.get(f"executions/{EXECUTION_ID}/").respond(json=EXECUTION_DETAIL)
 
@@ -556,6 +647,18 @@ async def test_read_unknown_execution(
         f"Execution \"{arguments['execution']}\" wasn't found, or you don't have access to it. "
         "Check the ID, URL or counter, and project for a counter."
     )
+
+
+async def test_stop_refuses_latest(server: ASGIServer, valohai_api: respx.MockRouter):
+    """An execution to stop must be the one the user confirmed, not whichever is newest when the call comes."""
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        with pytest.raises(ToolError) as error:
+            # any request to the API would fail as unmocked
+            await client.call_tool("stop_execution", {"execution": "latest"})
+
+    message = str(error.value)
+    assert all(part in message for part in ["latest", "ID", "URL", "counter"]), "Should ask for another reference"
+    assert "project" in message and "project_id" not in message, "Should name the run tools' project argument"
 
 
 async def call_stop_execution(server: ASGIServer, arguments: dict) -> dict:

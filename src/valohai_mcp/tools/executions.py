@@ -1,6 +1,6 @@
 import asyncio
 import re
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Collection, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from http import HTTPStatus
@@ -246,8 +246,11 @@ def datum_id_from_reference(reference: str) -> str:
         ) from None
 
 
-def execution_id_from_reference(reference: str) -> str:
-    """The execution ID in an execution's ID or URL (…/execution/<id>/)."""
+def execution_id_from_reference(reference: str, *, project_argument: str = "project_id") -> str:
+    """The execution ID in an execution's ID or URL (…/execution/<id>/).
+
+    `project_argument` is the name of the tool's argument that a counter needs, for the hint.
+    """
     if "/execution/" in reference:
         # the path only: the web app's tabs are URL fragments (#log)
         return urlsplit(reference).path.split("/execution/")[1].strip("/")
@@ -256,7 +259,7 @@ def execution_id_from_reference(reference: str) -> str:
     except ValueError:
         raise ToolError(
             f"{reference!r} doesn't refer to an execution. Give the execution's ID, its URL, or its counter "
-            "(#57) with project_id."
+            f"(#57) with {project_argument}."
         ) from None
     return reference
 
@@ -267,14 +270,15 @@ def counter_from_reference(reference: str) -> int | None:
     return int(counter) if counter.isdigit() else None
 
 
-def api_execution_id(reference: str, project_id: str | None) -> str:
+def api_execution_id(reference: str, project_id: str | None, *, project_argument: str = "project_id") -> str:
     """How the API addresses the execution that an ID, URL or counter (#57 or 57, in project_id) refers to.
 
-    The API takes <project ID>:<counter> wherever it takes an execution's ID.
+    The API takes <project ID>:<counter> wherever it takes an execution's ID. `project_argument` is the name of the
+    tool's argument that a counter needs, for the hint.
     """
     counter = counter_from_reference(reference)
     if counter is None:
-        return execution_id_from_reference(reference)
+        return execution_id_from_reference(reference, project_argument=project_argument)
     if project_id is None:
         raise ToolError(
             f"Execution {reference} is a counter, and counters are numbered per project: pass the project's ID as "
@@ -292,11 +296,32 @@ async def fetch_execution_id(
 ) -> str:
     """How the API addresses `reference`: "latest" (the newest execution), or any reference `api_execution_id` takes."""
     if reference == "latest":
-        latest_id = await fetch_latest_execution_id(api, filters={"creator": creator, "project": project_id})
-        if latest_id is None:
-            raise ToolError('No executions to use as "latest".')
-        return latest_id
+        return await require_latest_execution_id(api, filters={"creator": creator, "project": project_id})
     return api_execution_id(reference, project_id)
+
+
+async def require_latest_execution_id(
+    api: ValohaiAPI, *, filters: ExecutionFilters, statuses: Collection[str] | None = None
+) -> str:
+    """The ID of the newest execution that matches, for "latest"; if none does, an error that says what was looked for."""
+    search = await find_latest_execution(api, filters=filters, statuses=statuses)
+    if search.execution_id is not None:
+        return search.execution_id
+
+    looked_for = describe_latest(filters.get("step"), statuses)
+    if search.exhausted:
+        raise ToolError(f'No {looked_for} to use as "latest".')
+    raise ToolError(
+        f"No {looked_for} among the {search.searched} newest executions searched; give the execution explicitly."
+    )
+
+
+def describe_latest(step: str | None, statuses: Collection[str] | None) -> str:
+    """What "latest" looked for, for an error message, such as 'execution of step "train"'."""
+    description = "execution"
+    step_description = f' of step "{step}"' if step else ""
+    status_description = f" with a status of {', '.join(statuses)}" if statuses else ""
+    return "".join((description, step_description, status_description))
 
 
 @dataclass(frozen=True)
@@ -323,15 +348,27 @@ async def find_execution(
     return ExecutionSearch(None, exhausted=False, searched=searched)
 
 
+async def find_latest_execution(
+    api: ValohaiAPI, *, filters: ExecutionFilters, statuses: Collection[str] | None = None
+) -> ExecutionSearch:
+    """The newest execution that matches `filters`, with its step matched exactly, and with one of `statuses` if given."""
+    step = filters.get("step")
+    if step is None and statuses is None:
+        latest = await fetch_executions(api, filters=filters, limit=1)
+        return ExecutionSearch(latest[0]["id"] if latest else None, exhausted=True, searched=len(latest))
+
+    # the API's step filter matches by prefix (train also finds train-large), and its status filter takes one status
+    def matches(execution: ExecutionSummary) -> bool:
+        if step is not None and execution["step"] != step:
+            return False
+        return statuses is None or execution["status"] in statuses
+
+    return await find_execution(api, filters=filters, matches=matches)
+
+
 async def fetch_latest_execution_id(api: ValohaiAPI, *, filters: ExecutionFilters) -> str | None:
     """The ID of the newest execution that matches `filters`, with its step matched exactly; None if none does."""
-    step = filters.get("step")
-    if step is None:
-        latest = await fetch_executions(api, filters=filters, limit=1)
-        return latest[0]["id"] if latest else None
-    # the API's step filter matches by prefix: train also finds train-large
-    search = await find_execution(api, filters=filters, matches=lambda execution: execution["step"] == step)
-    return search.execution_id
+    return (await find_latest_execution(api, filters=filters)).execution_id
 
 
 async def fetch_previous_execution_id(api: ValohaiAPI, other: JSONObject, *, creator: int | None) -> str:
