@@ -350,6 +350,14 @@ async def call_get_execution_status(server: ASGIServer, arguments: dict) -> dict
     return result.structured_content
 
 
+def mock_status(valohai_api: respx.MockRouter, detail: dict) -> None:
+    """The status's requests for the execution in `detail`, with no usage or log lines."""
+    execution_id = detail["id"]
+    valohai_api.get(f"executions/{execution_id}/").respond(json=detail)
+    valohai_api.get(f"executions/{execution_id}/stats/").respond(HTTPStatus.NO_CONTENT)
+    valohai_api.get(f"executions/{execution_id}/events/").respond(json=events_page([]))
+
+
 async def test_execution_status(server: ASGIServer, valohai_api: respx.MockRouter):
     valohai_api.get(f"executions/{EXECUTION_ID}/").respond(json=EXECUTION_DETAIL)
     valohai_api.get(f"executions/{EXECUTION_ID}/stats/").respond(json={"stats": STATS})
@@ -384,12 +392,51 @@ async def test_execution_status(server: ASGIServer, valohai_api: respx.MockRoute
     }
 
 
+async def test_status_of_latest(server: ASGIServer, valohai_api: respx.MockRouter):
+    """`latest` is the newest execution in any status, such as one still running."""
+    mock_executions(valohai_api, [EXECUTION_DETAIL])
+    mock_status(valohai_api, EXECUTION_DETAIL)
+
+    result = await call_get_execution_status(server, {"execution": "latest"})
+
+    assert result["execution"]["id"] == EXECUTION_ID
+
+
+async def test_status_of_latest_of_step(server: ASGIServer, valohai_api: respx.MockRouter):
+    """The step matches exactly, as in the report: train doesn't match train-large."""
+    other_step = {**EXECUTION_DETAIL, "id": OTHER_EXECUTION_ID, "step": "train-large"}
+    of_step = EXECUTION_DETAIL
+    mock_executions(valohai_api, [other_step, of_step])
+    # both can be read, so that a wrong pick shows in the result
+    mock_status(valohai_api, other_step)
+    mock_status(valohai_api, of_step)
+
+    result = await call_get_execution_status(server, {"execution": "latest", "step": "train"})
+
+    assert result["execution"]["id"] == EXECUTION_ID
+
+
+async def test_status_refuses_latest_with_cursor(server: ASGIServer, valohai_api: respx.MockRouter):
+    """
+    A log cursor doesn't record its execution, so following "latest" could switch to a newer run.
+
+    The run is followed by the ID the first call returned.
+    """
+    arguments = {"execution": "latest", "since_cursor": "2026-12-07T18:33:04.492000|1"}
+    async with server.client(headers={"Authorization": f"Bearer {VALID_TOKEN}"}) as client:
+        with pytest.raises(ToolError) as error:
+            # any request to the API would fail as unmocked
+            await client.call_tool("get_execution_status", arguments)
+
+    message = str(error.value)
+    assert "since_cursor" in message and "latest" in message, "Should say that the cursor doesn't go with latest"
+    assert "ID" in message, "Should say to follow by the ID"
+
+
 async def test_queued_execution_status(server: ASGIServer, valohai_api: respx.MockRouter):
     """Before it runs, an execution has no metadata, stats or log."""
     queued = {**EXECUTION_DETAIL, "status": "queued", "duration": None, "cumulative_metadata": None}
-    valohai_api.get(f"executions/{EXECUTION_ID}/").respond(json=queued)
-    valohai_api.get(f"executions/{EXECUTION_ID}/stats/").respond(204)
-    valohai_api.get(f"executions/{EXECUTION_ID}/events/").respond(json=events_page([]))
+    mock_status(valohai_api, queued)
 
     result = await call_get_execution_status(server, {"execution": EXECUTION_ID})
 

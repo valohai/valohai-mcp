@@ -461,7 +461,7 @@ async def resolve_execution_id(api: ValohaiAPI, execution: str, project: str | N
 
 
 async def resolve_latest_execution_id(
-    api: ValohaiAPI, project: str | None, *, step: str | None, only_mine: bool, statuses: Collection[str]
+    api: ValohaiAPI, project: str | None, *, step: str | None, only_mine: bool, statuses: Collection[str] | None
 ) -> str:
     """
     How the API addresses the newest execution that matches.
@@ -470,12 +470,41 @@ async def resolve_latest_execution_id(
         project: The project's ID, owner/name, URL or name; None for any project.
         step: The step's exact name; None for any step.
         only_mine: Whether to count only the current user's executions.
-        statuses: The statuses the execution can have.
+        statuses: The statuses the execution can have; None for any status.
     """
     project_id = (await fetch_project(api, project))["id"] if project is not None else None
     creator = await fetch_current_user_id(api) if only_mine else None
     filters: ExecutionFilters = {"creator": creator, "project": project_id, "step": step}
     return await require_latest_execution_id(api, filters=filters, statuses=statuses)
+
+
+async def resolve_reference(  # ruff: ignore[too-many-arguments]  # the run tools' arguments, passed on
+    api: ValohaiAPI,
+    execution: str,
+    project: str | None,
+    *,
+    step: str | None,
+    only_mine: bool,
+    statuses: Collection[str] | None,
+) -> str:
+    """
+    How the API addresses `execution`: "latest" (the newest execution that matches), or an ID, URL or counter.
+
+    Args:
+        execution: The run tool's execution argument.
+        project: The project's ID, owner/name, URL or name: needed for a counter, and with "latest", only its
+            executions count.
+        step: The step's exact name, which "latest" must have; None for any step.
+        only_mine: Whether "latest" counts only the current user's executions.
+        statuses: The statuses "latest" can have; None for any status.
+    """
+    if execution == "latest":
+        return await resolve_latest_execution_id(api, project, step=step, only_mine=only_mine, statuses=statuses)
+    if step is not None:
+        raise ToolError(
+            f'step works only with execution="latest". Pass "latest" instead of {execution!r}, or leave the step out.'
+        )
+    return await resolve_execution_id(api, execution, project)
 
 
 def encode_cursor(cursor: LogCursor) -> str:
@@ -814,25 +843,39 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
 
     @mcp.tool
     async def get_execution_status(
-        execution: str, project: str | None = None, since_cursor: str | None = None
+        execution: str,
+        project: str | None = None,
+        since_cursor: str | None = None,
+        step: str | None = None,
+        only_mine: bool = True,
     ) -> ExecutionProgress:
         """
         Check how an execution is doing: its status, how long it has run, the latest value of each metric it
         printed, its CPU, memory and GPU use now and at peak (busy CPU cores, MiB, busy GPUs; each against what it
         has), and its newest log lines. Returns at once; it doesn't wait for the run.
 
-        To follow a run, call it again every so often (every 30 to 60 s suits most runs) with since_cursor set to
-        log.next_cursor: the log then has only the lines after those you have seen. If log.more is true, call again
-        right away. When finished is true and log.more is false, the run is over and its log read: call
-        get_execution_report for the summary.
+        To follow a run, call it again every so often (every 30 to 60 s suits most runs) with execution set to the
+        execution.id you got and since_cursor set to log.next_cursor: the log then has only the lines after those you
+        have seen. If log.more is true, call again right away. When finished is true and log.more is false, the run
+        is over and its log read: call get_execution_report for the summary.
 
         Args:
-            execution: The execution's ID, URL or counter (#57 or 57, with project).
-            project: The project's ID, owner/name, URL or name; needed for a counter.
+            execution: The execution's ID, URL or counter (#57 or 57, with project), or "latest": the newest
+                execution, in any status.
+            project: The project's ID, owner/name, URL or name; needed for a counter. With "latest", only this
+                project's executions count.
             since_cursor: The log.next_cursor of an earlier call on this execution.
+            step: The step's name, as list_steps gives it. With "latest", only this step's executions count.
+            only_mine: Whether "latest" counts only the current user's executions.
         """
+        # a cursor doesn't record its execution, so with "latest" it could be applied to a newer run's log
+        if execution == "latest" and since_cursor is not None:
+            raise ToolError(
+                "since_cursor works only with the execution's ID: pass the execution.id the first call returned, "
+                'not "latest".'
+            )
         api = get_request_api(settings)
-        execution_id = await resolve_execution_id(api, execution, project)
+        execution_id = await resolve_reference(api, execution, project, step=step, only_mine=only_mine, statuses=None)
         with report_execution_not_found(execution, project_argument="project"):
             return await fetch_status(api, execution_id, since_cursor)
 
@@ -858,17 +901,9 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
             only_mine: Whether "latest" counts only the current user's executions.
         """
         api = get_request_api(settings)
-        if execution == "latest":
-            execution_id = await resolve_latest_execution_id(
-                api, project, step=step, only_mine=only_mine, statuses=ENDED_STATUSES
-            )
-        elif step is not None:
-            raise ToolError(
-                f'step works only with execution="latest". Pass "latest" '
-                f"instead of {execution!r}, or leave the step out."
-            )
-        else:
-            execution_id = await resolve_execution_id(api, execution, project)
+        execution_id = await resolve_reference(
+            api, execution, project, step=step, only_mine=only_mine, statuses=ENDED_STATUSES
+        )
         with report_execution_not_found(execution, project_argument="project"):
             return await fetch_report(api, execution_id)
 
