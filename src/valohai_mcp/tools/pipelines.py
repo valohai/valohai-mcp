@@ -1,10 +1,11 @@
 import asyncio
 import json
-from typing import TypedDict
+from typing import Annotated, Literal, NotRequired, TypedDict
 
 import httpx
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
+from pydantic import Field, with_config
 
 from valohai_mcp.api import JSONObject, JSONValue, ValohaiAPI, ValohaiAPIError
 from valohai_mcp.auth import get_request_api
@@ -130,10 +131,43 @@ async def list_definitions(api: ValohaiAPI, project: str, commit: str | None, br
     }
 
 
+# Only this subset of the API's YAML-form graph is safe for caller-supplied definitions.
+@with_config(extra="forbid")
+class ParameterOverride(TypedDict):
+    name: str
+    default: JSONValue
+
+
+@with_config(extra="forbid")
+class Overrides(TypedDict):
+    parameters: list[ParameterOverride]
+
+
+@with_config(extra="forbid")
+class ExecutionNode(TypedDict):
+    name: str
+    type: Literal["execution"]
+    step: str
+    override: NotRequired[Overrides]
+
+
+@with_config(extra="forbid")
+class Connection(TypedDict):
+    source: str
+    target: str
+
+
+@with_config(extra="forbid")
+class InlineDefinition(TypedDict):
+    nodes: Annotated[list[ExecutionNode], Field(min_length=1)]
+    edges: list[Connection]
+
+
 class PipelineRequest(TypedDict):
     project: str
     commit: CommitInfo
-    pipeline: str
+    pipeline: str | None
+    inline: InlineDefinition | None
     nodes: list[PipelineNode]
     parameters: dict[str, JSONValue]
     title: str | None
@@ -185,6 +219,18 @@ def graph_with_parameters(template: JSONObject, values: JSONObject) -> JSONObjec
     }
 
 
+def convert_inline_overrides(inline: InlineDefinition, steps: dict[str, JSONObject]) -> None:
+    for node in inline["nodes"]:
+        if "override" not in node:
+            continue
+        parameters = {p["name"]: p for p in steps[node["step"]].get("parameters", [])}
+        for item in node["override"]["parameters"]:
+            name = item["name"]
+            if name not in parameters:
+                raise ToolError(f"Unknown parameter {name!r} for {node['step']!r}. Choose from: {names(parameters)}.")
+            item["default"] = convert_parameter(parameters[name], item["default"])
+
+
 UNKNOWN_OUTCOME = "The pipeline may have started. Check recent runs with get_context before trying again."
 
 
@@ -211,7 +257,7 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
     async def list_pipelines(project: str, commit: str | None = None, branch: str | None = None) -> Pipelines:
         """
         List pipeline definitions in valohai.yaml, their nodes and parameters, and the full commit identifier
-        for start_pipeline. Use get_context for recent runs and list_steps for individual steps.
+        for start_pipeline. Use get_context for recent runs, list_steps for steps to connect in a one-off run.
         A null parameter type means missing or conflicting target types; [] means multiple values. A step without
         an environment uses the project default (list_environments).
 
@@ -229,7 +275,8 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
     @mcp.tool(annotations={"readOnlyHint": False, "idempotentHint": False})
     async def start_pipeline(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
         project: str,
-        pipeline: str,
+        pipeline: str | None = None,
+        inline: InlineDefinition | None = None,
         commit: str | None = None,
         branch: str | None = None,
         parameters: dict[str, JSONValue] | None = None,
@@ -245,13 +292,21 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
 
         Args:
             project: The project's ID, owner/name, URL or name.
-            pipeline: A pipeline name from list_pipelines.
+            pipeline: A pipeline name from list_pipelines. Give this or inline, never both.
+            inline: One-off graph of existing list_steps steps, without editing valohai.yaml. Example:
+                {"nodes":[{"name":"a","type":"execution","step":"train",
+                "override":{"parameters":[{"name":"epochs","default":5}]}},
+                {"name":"b","type":"execution","step":"score"}],
+                "edges":[{"source":"a.output.model.bin","target":"b.input.model"}]}.
+                Valohai validates the graph on creation.
             commit: Full fetched identifier. A prefix is accepted for preview only.
             branch: Preview the newest fetched commit on this branch or tag instead of passing commit.
             parameters: Pipeline parameters by name; omitted values use the pipeline defaults.
             title: Optional title for the run.
             dry_run: True (default) checks without creating anything, including for deployment pipelines.
         """
+        if (pipeline is None) == (inline is None):
+            raise ToolError("Give exactly one of pipeline or inline.")
         api = get_request_api(settings)
         # Reserve half the call budget for the non-idempotent POST.
         try:
@@ -269,22 +324,31 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
             )
         steps = definitions(revision, "step")
         path = "pipelines/"
-        templates = definitions(revision, "pipeline")
-        if pipeline not in templates:
-            raise ToolError(f"Unknown pipeline {pipeline!r}. Choose from: {names(templates)}.")
-        template = templates[pipeline]
-        nodes = describe_nodes(template, steps, environments)
-        values = pipeline_values(template, steps, parameters or {})
-        if parameters:
-            payload = graph_with_parameters(template, values)
+        if inline is not None:
+            if parameters:
+                raise ToolError("For inline runs put values in each node's override.parameters, not parameters.")
+            nodes = describe_nodes(inline, steps, environments)
+            convert_inline_overrides(inline, steps)
+            values = {}
+            payload = dict(inline)
         else:
-            path = "pipelines/create-from-template/"
-            payload = {"name": pipeline}
+            templates = definitions(revision, "pipeline")
+            if pipeline not in templates:
+                raise ToolError(f"Unknown pipeline {pipeline!r}. Choose from: {names(templates)}.")
+            template = templates[pipeline]
+            nodes = describe_nodes(template, steps, environments)
+            values = pipeline_values(template, steps, parameters or {})
+            if parameters:
+                payload = graph_with_parameters(template, values)
+            else:
+                path = "pipelines/create-from-template/"
+                payload = {"name": pipeline}
 
         request: PipelineRequest = {
             "project": project_name(detail),
             "commit": summarize_commit(revision),
             "pipeline": pipeline,
+            "inline": inline,
             "nodes": nodes,
             "parameters": values,
             "title": title,

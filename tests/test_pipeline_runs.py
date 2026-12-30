@@ -72,6 +72,7 @@ CREATED = {
 }
 STARTED = {"id": CREATED["id"], "counter": 3, "status": "created", "url": CREATED["urls"]["display"]}
 REQUEST = {
+    "inline": None,
     "project": "acme/churn",
     "pipeline": "build",
     "commit": REVISION,
@@ -119,11 +120,29 @@ async def test_override_preserves_other_pipeline_defaults(server: ASGIServer, va
     }
 
 
+async def test_inline_pipeline(server: ASGIServer, valohai_api: respx.MockRouter):
+    mock_project(valohai_api)
+    create = valohai_api.post("pipelines/").respond(201, json=CREATED)
+    train = {**NODES[0], "override": {"parameters": [{"name": "epochs", "default": 5}]}}
+    inline = {"nodes": [train, NODES[1]], "edges": EDGES}
+    result = await call(server, "start_pipeline", **START, inline=inline)
+    assert result == {
+        "dry_run": False,
+        "request": {**REQUEST, "inline": inline, "pipeline": None, "parameters": {}},
+        "pipeline": STARTED,
+    }
+    assert json.loads(create.calls.last.request.content) == {**BASE, **inline}
+
+
 @pytest.mark.parametrize(
     ("arguments", "error"),
     [
         ({"pipeline": "build", "commit": "4c30"}, "full commit"),
         ({"pipeline": "build", "parameters": {"iterations": 0}}, "minimum"),
+        (
+            {"inline": {"nodes": [{**NODES[0], "override": {"parameters": [], "command": "other"}}], "edges": []}},
+            "command",
+        ),
     ],
 )
 async def test_refused_before_post(server: ASGIServer, valohai_api: respx.MockRouter, arguments: dict, error: str):
