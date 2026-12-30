@@ -543,11 +543,18 @@ def summarize_header(detail: JSONObject) -> ExecutionHeader:
     }
 
 
+def latest_metadata(detail: JSONObject) -> JSONObject | None:
+    metadata = detail["cumulative_metadata"]
+    if metadata is None:  # no metadata printed
+        return None
+    # _time is when the metadata was printed, not a metric
+    # Sort before capping so a different API key order doesn't change which metrics are shown.
+    return {key: metadata[key] for key in sorted(metadata) if key != "_time"}
+
+
 def latest_metrics(detail: JSONObject) -> tuple[dict[str, JSONValue], int]:
     """The latest value of each metadata key, capped, and how many keys the cap left out."""
-    metadata = detail["cumulative_metadata"] or {}  # None before the execution prints any metadata
-    # _time is when the metadata was printed, not a metric
-    metrics = {key: value for key, value in metadata.items() if key != "_time"}
+    metrics = latest_metadata(detail) or {}
     return dict(list(metrics.items())[:MAX_STATUS_METRICS]), max(len(metrics) - MAX_STATUS_METRICS, 0)
 
 

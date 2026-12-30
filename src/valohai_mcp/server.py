@@ -17,7 +17,8 @@ To run a step of the user's repository: find_project, list_steps, then start_exe
 with the user), follow it with get_execution_status, and summarize get_execution_report once it has finished.
 For pipelines, use list_pipelines or connect steps from list_steps in a one-off run. For uploaded code pass
 get_context's code.commit verbatim (including the leading ~); both lists default to Git commits. Preview with
-start_pipeline and confirm before starting unless the user already specified the run.
+start_pipeline and confirm before starting unless the user already specified the run. Follow the pipeline
+with get_pipeline_status, then get_pipeline_report for all nodes and their outputs.
 """
 
 
