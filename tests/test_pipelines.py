@@ -52,6 +52,10 @@ async def call(server: ASGIServer, tool: str, **arguments) -> dict:
 async def test_report_by_counter(server: ASGIServer, valohai_api: respx.MockRouter):
     valohai_api.get("projects/acme/churn/").respond(json=PROJECT)
     valohai_api.get(f"pipelines/{PROJECT_ID}:3/", params={"include": "environment"}).respond(json=PIPELINE)
+    output = {"name": "checkpoints/epoch-1", "id": "datum-1"}
+    valohai_api.get("data/", params__contains={"output_pipeline": PIPELINE_ID}).respond(
+        json={"results": [{**output, "output_execution_id": EXECUTION_ID}]}
+    )
     assert await call(server, "get_pipeline_report", pipeline="=3", project="acme/churn") == {
         "id": PIPELINE_ID,
         "project": "acme/churn",
@@ -69,6 +73,7 @@ async def test_report_by_counter(server: ASGIServer, valohai_api: respx.MockRout
                     "duration": 3.2,
                     "metadata": {"accuracy": 0, "valid": False},
                     "environment": "GPU",
+                    "outputs": [output],
                 },
             },
             SCORE,
@@ -79,6 +84,24 @@ async def test_report_by_counter(server: ASGIServer, valohai_api: respx.MockRout
         "edges_omitted": 0,
         "next_offset": None,
     }
+
+
+async def test_report_reused_execution(server: ASGIServer, valohai_api: respx.MockRouter):
+    # The original execution's outputs belong to another pipeline, not this one.
+    nodes = [{**node, "execution": EXECUTION} for node in (TRAIN, SCORE)]
+    valohai_api.get(f"pipelines/{PIPELINE_ID}/").respond(json={**PIPELINE, "nodes": nodes})
+    valohai_api.get("data/", params__contains={"output_pipeline": PIPELINE_ID}).respond(json={"results": []})
+    output = {"id": "datum-1", "name": "model.pt"}
+    fallback = valohai_api.get("data/", params__contains={"output_execution": EXECUTION_ID}).respond(
+        json={"results": [output]}
+    )
+    result = await call(server, "get_pipeline_report", metadata_keys=["accuracy", "loss"])
+    first, second = [node["execution"] for node in result["nodes"]]
+    assert first == second
+    assert first["outputs"] == [output]
+    assert first["metadata"] == {"accuracy": 0}
+    assert first["metadata_missing"] == ["loss"]
+    assert fallback.call_count == 1
 
 
 async def test_report_pages_keep_incoming_edges(server: ASGIServer, valohai_api: respx.MockRouter):

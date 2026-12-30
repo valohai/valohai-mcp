@@ -2,6 +2,7 @@ import asyncio
 import json
 import re
 from hashlib import blake2s
+from itertools import batched
 from typing import Annotated, Literal, NotRequired, TypedDict
 from urllib.parse import urlsplit
 
@@ -33,6 +34,8 @@ MAX_NODES = 30
 MAX_EDGES = 100
 MAX_NAME = 200
 MAX_DISPLAY_URL = 512
+MAX_OUTPUTS = 8
+MAX_CONCURRENT_READS = 8
 MAX_KEYS = 16
 MAX_KEY_LENGTH = 100
 MAX_VALUE_BYTES = 512
@@ -276,6 +279,11 @@ async def create_pipeline(api: ValohaiAPI, path: str, payload: JSONObject) -> St
         raise ToolError(UNKNOWN_OUTCOME) from e
 
 
+class Output(TypedDict):
+    name: str
+    id: str
+
+
 class Execution(TypedDict):
     id: str
     reference: str
@@ -285,6 +293,8 @@ class Execution(TypedDict):
     metadata_missing: NotRequired[list[str]]
     metadata_omitted: NotRequired[int]
     environment: str
+    outputs: list[Output] | None
+    outputs_total: NotRequired[int]
 
 
 class NodeSummary(TypedDict):
@@ -353,7 +363,7 @@ def json_size(value: object) -> int:
     return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
 
 
-def summarize_execution(execution: JSONObject, keys: list[str] | None) -> Execution:
+def summarize_execution(execution: JSONObject, keys: list[str] | None, outputs: list[Output]) -> Execution:
     result: Execution = {
         "id": execution["id"],
         "reference": f"#{execution['counter']}",
@@ -361,7 +371,11 @@ def summarize_execution(execution: JSONObject, keys: list[str] | None) -> Execut
         "duration": execution["duration"],  # None when stopped before running
         "metadata": None,
         "environment": truncate(execution["environment"]["name"], MAX_NAME),
+        # No matching data for a nonzero count means the outputs are no longer available.
+        "outputs": outputs if outputs or not execution["n_outputs"] else None,
     }
+    if execution["n_outputs"] > len(outputs):
+        result["outputs_total"] = execution["n_outputs"]
     metadata = latest_metadata(execution)
     if metadata is None:
         return result
@@ -411,6 +425,34 @@ def summarize_edge(edge: JSONObject) -> Edge:
     }
 
 
+def summarize_output(datum: JSONObject) -> Output:
+    return {"id": datum["id"], "name": truncate(datum["name"], MAX_NAME)}
+
+
+async def fetch_outputs(api: ValohaiAPI, pipeline_id: str, runs: dict[str, JSONObject]) -> dict[str, list[Output]]:
+    # Fetch outputs for the whole graph in one request. Reused executions can belong to another pipeline,
+    # and a large run can fill the page, so check against the counts on the embedded executions.
+    outputs: dict[str, list[Output]] = {key: [] for key in runs}
+    wanted = {key: min(run["n_outputs"], MAX_OUTPUTS) for key, run in runs.items() if run["n_outputs"]}
+    if not wanted:
+        return outputs
+
+    page = await api.get("data/", {"output_pipeline": pipeline_id, "limit": MAX_NODES * MAX_OUTPUTS, "no_count": 1})
+    for datum in page["results"]:
+        key = datum["output_execution_id"]
+        if key in wanted and len(outputs[key]) < wanted[key]:
+            outputs[key].append(summarize_output(datum))
+
+    async def fill(key: str) -> None:
+        page = await api.get("data/", {"output_execution": key, "limit": MAX_OUTPUTS, "no_count": 1})
+        outputs[key] = [summarize_output(d) for d in page["results"]]
+
+    missing = (key for key, count in wanted.items() if len(outputs[key]) < count)
+    for batch in batched(missing, MAX_CONCURRENT_READS, strict=False):
+        await asyncio.gather(*(fill(key) for key in batch))
+    return outputs
+
+
 def fit_page(report: PipelineReport, edges: list[JSONObject], offset: int) -> None:
     # Each edge travels with its target, even when the source was on a different page.
     nodes = report["nodes"]
@@ -437,10 +479,11 @@ def node_page(detail: JSONObject, offset: int) -> list[JSONObject]:
     return sorted(detail["nodes"], key=lambda node: node["id"])[offset : offset + MAX_NODES]
 
 
-def summarize_report(detail: JSONObject, keys: list[str] | None, offset: int) -> PipelineReport:
+async def fetch_report(api: ValohaiAPI, detail: JSONObject, keys: list[str] | None, offset: int) -> PipelineReport:
     nodes = node_page(detail, offset)
     runs = {run["id"]: run for node in nodes if (run := embedded_execution(node)) is not None}
-    executions = {key: summarize_execution(run, keys) for key, run in runs.items()}
+    outputs = await fetch_outputs(api, detail["id"], runs)
+    executions = {key: summarize_execution(run, keys, outputs[key]) for key, run in runs.items()}
     report: PipelineReport = {
         "id": detail["id"],
         "project": truncate(project_name(detail["project"]), MAX_NAME),
@@ -679,7 +722,7 @@ def register_pipeline_reads(mcp: FastMCP, *, settings: Settings) -> None:
     ) -> PipelineReport:
         """
         Get a finished pipeline's graph and results instead of looking up each execution. Includes status,
-        duration, environment and final metadata per execution.
+        duration, environment, final metadata and outputs per execution.
         Use get_pipeline_status while running. Join incoming edges by node ID. Null means unavailable.
 
         Args:
@@ -696,6 +739,6 @@ def register_pipeline_reads(mcp: FastMCP, *, settings: Settings) -> None:
                     raise ToolError(
                         f"NOT_FINISHED: Pipeline {pipeline} is {detail['status']}. Check get_pipeline_status."
                     )
-                return summarize_report(detail, metadata_keys, offset)
+                return await fetch_report(api, detail, metadata_keys, offset)
         except (TimeoutError, httpx.TimeoutException) as e:
             raise ToolError("Timed out reading the pipeline report. Try again.") from e
