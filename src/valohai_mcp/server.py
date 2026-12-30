@@ -8,13 +8,16 @@ from starlette.responses import PlainTextResponse
 from valohai_mcp import prompts
 from valohai_mcp.auth import create_auth_provider
 from valohai_mcp.settings import Settings
-from valohai_mcp.tools import context, executions, project_creation, project_settings, projects, runs
+from valohai_mcp.tools import context, executions, pipelines, project_creation, project_settings, projects, runs
 
 INSTRUCTIONS = """
 Tools for the Valohai MLOps platform, acting as the signed-in Valohai user.
 Executions are runs of one step of a project's valohai.yaml.
 To run a step of the user's repository: find_project, list_steps, then start_execution (dry_run first, and confirm
 with the user), follow it with get_execution_status, and summarize get_execution_report once it has finished.
+For pipelines, use list_pipelines or connect steps from list_steps in a one-off run. For uploaded code pass
+get_context's code.commit verbatim (including the leading ~); both lists default to Git commits. Preview with
+start_pipeline and confirm before starting unless the user already specified the run.
 """
 
 
@@ -28,6 +31,7 @@ def create_server(settings: Settings) -> FastMCP:
     project_settings.register(mcp, settings=settings)
     project_creation.register(mcp, settings=settings)
     runs.register(mcp, settings=settings)
+    pipelines.register(mcp, settings=settings)
     prompts.register(mcp)
 
     @mcp.custom_route("/health", methods=["GET"])

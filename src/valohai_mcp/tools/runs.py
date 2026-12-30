@@ -1,4 +1,5 @@
 import asyncio
+import math
 from datetime import datetime
 from typing import Literal, TypedDict
 
@@ -103,8 +104,8 @@ def to_float(value: JSONValue) -> float:
             value = float(value)
         except ValueError:
             raise TypeError(f"{value!r} isn't a number") from None
-    if not is_number(value):
-        raise TypeError(f"{value!r} isn't a number")
+    if not is_number(value) or not math.isfinite(value):
+        raise TypeError(f"{value!r} isn't a finite number")
     return float(value)
 
 
@@ -142,6 +143,15 @@ def convert_value(definition: JSONObject, value: JSONValue) -> JSONValue:
     return converted
 
 
+def convert_parameter(definition: JSONObject, value: JSONValue) -> JSONValue:
+    try:
+        if "multiple" in definition:
+            return [convert_value(definition, v) for v in (value if isinstance(value, list) else [value])]
+        return convert_value(definition, value)
+    except (TypeError, ValueError, OverflowError, KeyError) as e:
+        raise ToolError(f"Parameter {definition['name']!r} ({definition['type']}): {e}.") from e
+
+
 def resolve_parameters(step: JSONObject, given: dict[str, JSONValue], errors: list[str]) -> dict[str, JSONValue]:
     """
     The parameters to send: `given` converted to their types, and the defaults of the rest. Valohai fills in
@@ -155,12 +165,9 @@ def resolve_parameters(step: JSONObject, given: dict[str, JSONValue], errors: li
             errors.append(f"Unknown parameter {name!r}. The step's parameters are: {names(definitions)}.")
             continue
         try:
-            if "multiple" in definition:
-                resolved[name] = [convert_value(definition, v) for v in (value if isinstance(value, list) else [value])]
-            else:
-                resolved[name] = convert_value(definition, value)
-        except (TypeError, ValueError) as e:
-            errors.append(f"Parameter {name!r} ({definition['type']}): {e}.")
+            resolved[name] = convert_parameter(definition, value)
+        except ToolError as e:
+            errors.append(str(e))
     for name, definition in definitions.items():
         if name in given:
             continue
@@ -193,6 +200,13 @@ def resolve_inputs(step: JSONObject, given: dict[str, InputURLs], errors: list[s
         if name not in given and not resolved.get(name) and not definition["optional"]:
             errors.append(f"Input {name!r} is required and has no default: give one or more URLs or datum URLs.")
     return resolved
+
+
+async def fetch_environments(api: ValohaiAPI, project_id: str) -> JSONObject:
+    return await api.get(
+        "environments/",
+        {"project": project_id, "enabled": "true", "include": "is_default", "limit": MAX_SCANNED_ENVIRONMENTS},
+    )
 
 
 def resolve_environment(step: JSONObject, environments: JSONObject, requested: str | None, errors: list[str]) -> str:
@@ -280,10 +294,7 @@ async def resolve_request(api: ValohaiAPI, arguments: StartArguments) -> tuple[E
     project = await fetch_project(api, arguments["project"])
     (commit_detail, fetch), environments = await asyncio.gather(
         find_commit_to_run(api, project["id"], commit, branch),
-        api.get(
-            "environments/",
-            {"project": project["id"], "enabled": "true", "include": "is_default", "limit": MAX_SCANNED_ENVIRONMENTS},
-        ),
+        fetch_environments(api, project["id"]),
     )
     steps = [d["step"] for d in commit_detail["config"] if "step" in d]
     step = next((s for s in steps if s["name"] == step_name), None)
