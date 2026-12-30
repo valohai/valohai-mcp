@@ -97,6 +97,7 @@ The server refuses requests whose `Host` isn't localhost or the host of `VALOHAI
 | `list_environments`             | tool   | The environments a project can run in, the default first: GPU, description, price per hour, queue length                                       |
 | `start_pipeline`                | tool   | Preview or start a named pipeline or a one-off graph of existing steps. Defaults to preview; starting requires the full commit identifier       |
 | `start_execution`               | tool   | Start a step at a pushed commit, after checking parameters, inputs and environment; `dry_run` only checks                                      |
+| `get_pipeline_status`           | tool   | Overall status, node states and latest metrics. Pass the cursor to see only changed nodes                                                       |
 | `get_execution_status`          | tool   | How an execution is doing: status, latest metrics, CPU, memory and GPU use, and log lines since a cursor                                       |
 | `get_execution_logs`            | tool   | An execution's log: the last lines, or the lines since a cursor                                                                                |
 | `get_execution_report`          | tool   | A finished execution's summary: what ran, outcome, timing, price, metrics, resource use and outputs                                            |
