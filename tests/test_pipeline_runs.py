@@ -1,4 +1,9 @@
+import json
+
+import httpx
+import pytest
 import respx
+from fastmcp.exceptions import ToolError
 from fastmcp.utilities.tests import ASGIServer
 
 from tests.conftest import VALID_TOKEN
@@ -27,6 +32,9 @@ def mock_project(api: respx.MockRouter, template: dict = TEMPLATE) -> None:
     api.get("projects/acme/churn/").respond(json=PROJECT)
     api.get("commits/").respond(json={"results": [COMMIT]})
     api.get(f"commits/{COMMIT['identifier']}/").respond(json={**COMMIT, "config": [*STEPS, {"pipeline": template}]})
+    api.get("environments/").respond(
+        json={"count": 2, "results": [{"slug": "cpu", "is_default": True}, {"slug": "gpu", "is_default": False}]}
+    )
 
 
 async def call(server: ASGIServer, tool: str, **kwargs):
@@ -52,3 +60,61 @@ async def test_list_pipelines(server: ASGIServer, valohai_api: respx.MockRouter)
             }
         ],
     }
+
+
+START = {"commit": COMMIT["identifier"], "dry_run": False}
+BASE = {"project": PROJECT_ID, "commit": COMMIT["identifier"]}
+CREATED = {
+    "id": "01a251c3-dfef-7b4e-54cd-c99560b1f3d5",
+    "counter": 3,
+    "status": "created",
+    "urls": {"display": "https://valohai.test/p/acme/churn/pipeline/01a251c3-dfef-7b4e-54cd-c99560b1f3d5/"},
+}
+STARTED = {"id": CREATED["id"], "counter": 3, "status": "created", "url": CREATED["urls"]["display"]}
+REQUEST = {
+    "project": "acme/churn",
+    "pipeline": "build",
+    "commit": REVISION,
+    "nodes": [{**NODES[0], "environment": "cpu"}, {**NODES[1], "environment": "gpu"}],
+    "parameters": {"iterations": 2, "threshold": 0.3},
+    "title": None,
+}
+
+
+async def test_preview_then_start_template_with_deployment(server: ASGIServer, valohai_api: respx.MockRouter):
+    deployment = {"name": "publish", "type": "deployment"}
+    mock_project(valohai_api, {**TEMPLATE, "nodes": [*NODES, deployment]})
+    result = await call(server, "start_pipeline", pipeline="build", branch="main")
+    assert result == {
+        "dry_run": True,
+        "request": {**REQUEST, "nodes": [*REQUEST["nodes"], {**deployment, "step": None, "environment": None}]},
+        "pipeline": None,
+    }
+    assert all(c.request.method == "GET" for c in valohai_api.calls)
+
+    # With no overrides Valohai instantiates the named template, including its defaults.
+    create = valohai_api.post("pipelines/create-from-template/").respond(201, json=CREATED)
+    started = await call(server, "start_pipeline", pipeline="build", **START)
+    assert started == {**result, "dry_run": False, "pipeline": STARTED}
+    assert json.loads(create.calls.last.request.content) == {**BASE, "name": "build"}
+
+
+@pytest.mark.parametrize(
+    ("arguments", "error"),
+    [
+        ({"pipeline": "build", "commit": "4c30"}, "full commit"),
+    ],
+)
+async def test_refused_before_post(server: ASGIServer, valohai_api: respx.MockRouter, arguments: dict, error: str):
+    mock_project(valohai_api)
+    with pytest.raises(ToolError, match=error):
+        await call(server, "start_pipeline", **{**START, **arguments})
+    assert all(c.request.method == "GET" for c in valohai_api.calls)
+
+
+async def test_no_retry_after_timeout(server: ASGIServer, valohai_api: respx.MockRouter):
+    mock_project(valohai_api)
+    create = valohai_api.post("pipelines/create-from-template/").mock(side_effect=httpx.ReadTimeout("no response"))
+    with pytest.raises(ToolError, match="may have started"):
+        await call(server, "start_pipeline", **START, pipeline="build")
+    assert create.call_count == 1

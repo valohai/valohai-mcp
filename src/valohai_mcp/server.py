@@ -15,6 +15,9 @@ Tools for the Valohai MLOps platform, acting as the signed-in Valohai user.
 Executions are runs of one step of a project's valohai.yaml.
 To run a step of the user's repository: find_project, list_steps, then start_execution (dry_run first, and confirm
 with the user), follow it with get_execution_status, and summarize get_execution_report once it has finished.
+For pipelines, use list_pipelines to find a pipeline by name. For uploaded code pass
+get_context's code.commit verbatim (including the leading ~); both lists default to Git commits. Preview with
+start_pipeline and confirm before starting unless the user already specified the run.
 """
 
 

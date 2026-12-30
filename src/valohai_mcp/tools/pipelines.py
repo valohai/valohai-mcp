@@ -6,11 +6,12 @@ import httpx
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 
-from valohai_mcp.api import JSONObject, JSONValue, ValohaiAPI
+from valohai_mcp.api import JSONObject, JSONValue, ValohaiAPI, ValohaiAPIError
 from valohai_mcp.auth import get_request_api
 from valohai_mcp.settings import Settings
 from valohai_mcp.tools.context import fetch_project, project_name
 from valohai_mcp.tools.projects import CommitInfo, find_commit, summarize_commit
+from valohai_mcp.tools.runs import fetch_environments, names, resolve_environment
 
 MAX_PIPELINES = 30
 MAX_DEFINITION_BYTES = 32 * 1024
@@ -48,15 +49,24 @@ def definitions(commit: JSONObject, kind: str) -> dict[str, JSONObject]:
     return {item[kind]["name"]: item[kind] for item in commit["config"] if kind in item}
 
 
-def describe_nodes(template: JSONObject, steps: dict[str, JSONObject]) -> list[PipelineNode]:
+def describe_nodes(
+    template: JSONObject, steps: dict[str, JSONObject], environments: JSONObject | None = None
+) -> list[PipelineNode]:
     nodes: list[PipelineNode] = []
+    errors = []
     for node in template["nodes"]:
         # Deployment and other non-step nodes need not refer to a step.
         step = node.get("step")
         environment = node.get("override", {}).get("environment")
-        if step in steps:
+        if environments is not None and node["type"] in {"execution", "task"}:
+            if step not in steps:
+                raise ToolError(f"Unknown step {step!r} for {node['name']!r}. Choose from: {names(steps)}.")
+            environment = resolve_environment(steps[step], environments, environment, errors)
+        elif step in steps:
             environment = environment or steps[step].get("environment")
         nodes.append({"name": node["name"], "type": node["type"], "step": step, "environment": environment})
+    if errors:
+        raise ToolError("Can't run pipeline: " + " ".join(errors))
     return nodes
 
 
@@ -120,12 +130,65 @@ async def list_definitions(api: ValohaiAPI, project: str, commit: str | None, br
     }
 
 
+class PipelineRequest(TypedDict):
+    project: str
+    commit: CommitInfo
+    pipeline: str
+    nodes: list[PipelineNode]
+    parameters: dict[str, JSONValue]
+    title: str | None
+
+
+class StartedPipeline(TypedDict):
+    id: str
+    counter: int
+    status: str
+    url: str
+
+
+class StartResult(TypedDict):
+    dry_run: bool
+    request: PipelineRequest
+    pipeline: StartedPipeline | None
+
+
+def pipeline_values(template: JSONObject) -> JSONObject:
+    values = {}
+    for parameter in template.get("parameters", []):
+        name = parameter["name"]
+        if parameter.get("default") is None:
+            raise ToolError(f"Give pipeline parameter {name!r} a default in valohai.yaml.")
+        values[name] = parameter["default"]
+    return values
+
+
+UNKNOWN_OUTCOME = "The pipeline may have started. Check recent runs with get_context before trying again."
+
+
+async def create_pipeline(api: ValohaiAPI, path: str, payload: JSONObject) -> StartedPipeline:
+    try:
+        async with asyncio.timeout(TOOL_TIMEOUT / 2):
+            created = await api.post(path, payload)
+        return {
+            "id": created["id"],
+            "counter": created["counter"],
+            "status": created["status"],
+            "url": created["urls"]["display"],
+        }
+    except ValohaiAPIError as e:
+        if e.status_code < 500:
+            raise
+        raise ToolError(f"HTTP {e.status_code}: {UNKNOWN_OUTCOME}") from e
+    except (TimeoutError, httpx.RequestError, ValueError, KeyError, TypeError) as e:
+        raise ToolError(UNKNOWN_OUTCOME) from e
+
+
 def register(mcp: FastMCP, *, settings: Settings) -> None:
     @mcp.tool
     async def list_pipelines(project: str, commit: str | None = None, branch: str | None = None) -> Pipelines:
         """
-        List pipeline definitions in valohai.yaml, their nodes and parameters, and the full commit identifier.
-        Use get_context for recent runs and list_steps for individual steps.
+        List pipeline definitions in valohai.yaml, their nodes and parameters, and the full commit identifier
+        for start_pipeline. Use get_context for recent runs and list_steps for individual steps.
         A null parameter type means missing or conflicting target types; [] means multiple values. A step without
         an environment uses the project default (list_environments).
 
@@ -139,3 +202,71 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
                 return await list_definitions(get_request_api(settings), project, commit, branch)
         except (TimeoutError, httpx.TimeoutException) as e:
             raise ToolError("Timed out listing pipelines. Try again.") from e
+
+    @mcp.tool(annotations={"readOnlyHint": False, "idempotentHint": False})
+    async def start_pipeline(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+        project: str,
+        pipeline: str,
+        commit: str | None = None,
+        branch: str | None = None,
+        title: str | None = None,
+        dry_run: bool = True,
+    ) -> StartResult:
+        """
+        Preview or start one pipeline. Starting changes data, costs money and may deploy a model (scope `api`).
+        Confirm the pipeline, exact commit, values and node environments unless the user already specified them.
+        Check deployments explicitly. Project defaults are resolved again at start. To launch, pass dry_run=false
+        and request.commit.identifier instead of branch. Returns ID, counter, status and URL without waiting.
+        Never retry an uncertain start: check get_context.
+
+        Args:
+            project: The project's ID, owner/name, URL or name.
+            pipeline: A pipeline name from list_pipelines.
+            commit: Full fetched identifier. A prefix is accepted for preview only.
+            branch: Preview the newest fetched commit on this branch or tag instead of passing commit.
+            title: Optional title for the run.
+            dry_run: True (default) checks without creating anything, including for deployment pipelines.
+        """
+        api = get_request_api(settings)
+        # Reserve half the call budget for the non-idempotent POST.
+        try:
+            async with asyncio.timeout(TOOL_TIMEOUT / 2):
+                detail = await fetch_project(api, project)
+                revision, environments = await asyncio.gather(
+                    find_commit(api, detail["id"], commit, branch), fetch_environments(api, detail["id"])
+                )
+        except (TimeoutError, httpx.TimeoutException) as e:
+            raise ToolError("Timed out checking the pipeline. Nothing started.") from e
+
+        if not dry_run and commit != revision["identifier"]:
+            raise ToolError(
+                "Preview with dry_run=true, then pass the approved full commit identifier, not a branch or prefix."
+            )
+        steps = definitions(revision, "step")
+        templates = definitions(revision, "pipeline")
+        if pipeline not in templates:
+            raise ToolError(f"Unknown pipeline {pipeline!r}. Choose from: {names(templates)}.")
+        template = templates[pipeline]
+        nodes = describe_nodes(template, steps, environments)
+        values = pipeline_values(template)
+        path = "pipelines/create-from-template/"
+        payload = {"name": pipeline}
+
+        request: PipelineRequest = {
+            "project": project_name(detail),
+            "commit": summarize_commit(revision),
+            "pipeline": pipeline,
+            "nodes": nodes,
+            "parameters": values,
+            "title": title,
+        }
+        if len(json.dumps(request)) > MAX_DEFINITION_BYTES:
+            raise ToolError("Pipeline preview is too large to confirm. Choose a smaller pipeline.")
+        if dry_run:
+            return {"dry_run": True, "request": request, "pipeline": None}
+
+        payload.update(project=detail["id"], commit=revision["identifier"])
+        if title:
+            payload["title"] = title
+        created = await create_pipeline(api, path, payload)
+        return {"dry_run": False, "request": request, "pipeline": created}
