@@ -38,6 +38,9 @@ MAX_OUTPUTS = 8
 MAX_CONCURRENT_READS = 8
 MAX_KEYS = 16
 MAX_KEY_LENGTH = 100
+EVENT_LIMIT = 100
+MAX_LINE = 160
+DEFAULT_TAIL = 20
 MAX_VALUE_BYTES = 512
 MAX_NODE_METRIC_BYTES = 512
 FINGERPRINT_BYTES = 8
@@ -295,6 +298,10 @@ class Execution(TypedDict):
     environment: str
     outputs: list[Output] | None
     outputs_total: NotRequired[int]
+    log_tail: list[str] | None
+    logs_skipped: NotRequired[bool]
+    events_truncated: NotRequired[bool]
+    logs_truncated: NotRequired[bool]
 
 
 class NodeSummary(TypedDict):
@@ -373,6 +380,7 @@ def summarize_execution(execution: JSONObject, keys: list[str] | None, outputs: 
         "environment": truncate(execution["environment"]["name"], MAX_NAME),
         # No matching data for a nonzero count means the outputs are no longer available.
         "outputs": outputs if outputs or not execution["n_outputs"] else None,
+        "log_tail": None,
     }
     if execution["n_outputs"] > len(outputs):
         result["outputs_total"] = execution["n_outputs"]
@@ -425,6 +433,20 @@ def summarize_edge(edge: JSONObject) -> Edge:
     }
 
 
+def add_logs(result: Execution, page: JSONObject | None, tail: int) -> None:
+    if tail == 0:
+        result["logs_skipped"] = True
+        return
+    if page is None:  # no event page for this execution
+        return
+    if page["truncated"]:
+        result["events_truncated"] = True
+    events = [event for event in page["events"] if event["stream"] in {"stdout", "stderr"}]
+    if len(events) > tail:
+        result["logs_truncated"] = True
+    result["log_tail"] = [f"[{e['stream']}] {truncate(e['message'], MAX_LINE)}" for e in events[-tail:]]
+
+
 def summarize_output(datum: JSONObject) -> Output:
     return {"id": datum["id"], "name": truncate(datum["name"], MAX_NAME)}
 
@@ -453,6 +475,19 @@ async def fetch_outputs(api: ValohaiAPI, pipeline_id: str, runs: dict[str, JSONO
     return outputs
 
 
+async def fetch_events(api: ValohaiAPI, runs: dict[str, JSONObject], tail: int) -> JSONObject:
+    if not tail or not runs:
+        return {}
+    # multi_events uses repeated id parameters, not a comma-separated list.
+    try:
+        result = await api.get("executions/multi_events/", {"id": list(runs), "limit": EVENT_LIMIT})
+    except ValohaiAPIError as e:
+        if e.status_code != 404:
+            raise
+        return {}  # Deleted executions may no longer have an event page.
+    return result["events"]
+
+
 def fit_page(report: PipelineReport, edges: list[JSONObject], offset: int) -> None:
     # Each edge travels with its target, even when the source was on a different page.
     nodes = report["nodes"]
@@ -469,6 +504,9 @@ def fit_page(report: PipelineReport, edges: list[JSONObject], offset: int) -> No
         if len(nodes) > 1:
             # Keep the requested evidence intact and page the graph instead.
             del nodes[(len(nodes) + 1) // 2 :]
+        elif (run := nodes[0]["execution"]) and (lines := run["log_tail"]):
+            run["log_tail"] = lines[(len(lines) + 1) // 2 :]
+            run["logs_truncated"] = True
         elif report["edges"]:
             limit = len(report["edges"]) // 2
         else:
@@ -479,11 +517,15 @@ def node_page(detail: JSONObject, offset: int) -> list[JSONObject]:
     return sorted(detail["nodes"], key=lambda node: node["id"])[offset : offset + MAX_NODES]
 
 
-async def fetch_report(api: ValohaiAPI, detail: JSONObject, keys: list[str] | None, offset: int) -> PipelineReport:
+async def fetch_report(
+    api: ValohaiAPI, detail: JSONObject, keys: list[str] | None, tail: int, offset: int
+) -> PipelineReport:
     nodes = node_page(detail, offset)
     runs = {run["id"]: run for node in nodes if (run := embedded_execution(node)) is not None}
-    outputs = await fetch_outputs(api, detail["id"], runs)
+    outputs, events = await asyncio.gather(fetch_outputs(api, detail["id"], runs), fetch_events(api, runs, tail))
     executions = {key: summarize_execution(run, keys, outputs[key]) for key, run in runs.items()}
+    for key, execution in executions.items():
+        add_logs(execution, events.get(key), tail)
     report: PipelineReport = {
         "id": detail["id"],
         "project": truncate(project_name(detail["project"]), MAX_NAME),
@@ -698,7 +740,7 @@ def register_pipeline_reads(mcp: FastMCP, *, settings: Settings) -> None:
         """
         Follow a pipeline without waiting or polling individual executions. Returns the overall status and each
         node's status, execution ID and latest metrics. Poll with since_cursor=next_cursor to get only changed
-        nodes. Once complete, error or stopped, use get_pipeline_report for final results.
+        nodes. Once complete, error or stopped, use get_pipeline_report for final results, outputs and logs.
 
         Args:
             pipeline: The pipeline's ID, display URL or counter (=3, with project).
@@ -718,17 +760,23 @@ def register_pipeline_reads(mcp: FastMCP, *, settings: Settings) -> None:
         pipeline: str,
         project: str | None = None,
         metadata_keys: MetadataKeys | None = None,
+        log_tail: Annotated[int, Field(ge=0, le=EVENT_LIMIT)] = DEFAULT_TAIL,
         offset: Annotated[int, Field(ge=0)] = 0,
     ) -> PipelineReport:
         """
         Get a finished pipeline's graph and results instead of looking up each execution. Includes status,
-        duration, environment, final metadata and outputs per execution.
+        duration, environment, final metadata, output names and datum IDs, and stdout/stderr per execution.
         Use get_pipeline_status while running. Join incoming edges by node ID. Null means unavailable.
+
+        If logs and execution metadata don't explain a result, check the relevant output's file metadata.
+        Use outputs[].id as the datum ID in the Valohai REST API, GET /api/v0/data/{id}/, and read metadata.
+        No file download is needed. For truncated logs use get_execution_logs. [...] marks shortened text.
 
         Args:
             pipeline: The pipeline's ID, display URL or counter (=3, with project).
             project: The project's ID, owner/name, URL or name; needed for a counter.
             metadata_keys: Final execution metadata keys to include. Omit for all within limits, [] for none.
+            log_tail: Application lines per execution (default 20, zero skips logs).
             offset: Pass next_offset for the next page in node ID order. Null next_offset means done.
         """
         api = get_request_api(settings)
@@ -739,6 +787,6 @@ def register_pipeline_reads(mcp: FastMCP, *, settings: Settings) -> None:
                     raise ToolError(
                         f"NOT_FINISHED: Pipeline {pipeline} is {detail['status']}. Check get_pipeline_status."
                     )
-                return await fetch_report(api, detail, metadata_keys, offset)
+                return await fetch_report(api, detail, metadata_keys, log_tail, offset)
         except (TimeoutError, httpx.TimeoutException) as e:
-            raise ToolError("Timed out reading the pipeline report. Try again.") from e
+            raise ToolError("Timed out reading the pipeline report. Try again with log_tail=0.") from e

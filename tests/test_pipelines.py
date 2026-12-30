@@ -56,6 +56,10 @@ async def test_report_by_counter(server: ASGIServer, valohai_api: respx.MockRout
     valohai_api.get("data/", params__contains={"output_pipeline": PIPELINE_ID}).respond(
         json={"results": [{**output, "output_execution_id": EXECUTION_ID}]}
     )
+    events = [{"stream": "stdout", "message": "saved"}, {"stream": "status", "message": "error"}]
+    valohai_api.get("executions/multi_events/", params__contains={"id": EXECUTION_ID}).respond(
+        json={"events": {EXECUTION_ID: {"events": events, "truncated": False}}}
+    )
     assert await call(server, "get_pipeline_report", pipeline="=3", project="acme/churn") == {
         "id": PIPELINE_ID,
         "project": "acme/churn",
@@ -74,6 +78,7 @@ async def test_report_by_counter(server: ASGIServer, valohai_api: respx.MockRout
                     "metadata": {"accuracy": 0, "valid": False},
                     "environment": "GPU",
                     "outputs": [output],
+                    "log_tail": ["[stdout] saved"],
                 },
             },
             SCORE,
@@ -95,12 +100,13 @@ async def test_report_reused_execution(server: ASGIServer, valohai_api: respx.Mo
     fallback = valohai_api.get("data/", params__contains={"output_execution": EXECUTION_ID}).respond(
         json={"results": [output]}
     )
-    result = await call(server, "get_pipeline_report", metadata_keys=["accuracy", "loss"])
+    result = await call(server, "get_pipeline_report", log_tail=0, metadata_keys=["accuracy", "loss"])
     first, second = [node["execution"] for node in result["nodes"]]
     assert first == second
     assert first["outputs"] == [output]
     assert first["metadata"] == {"accuracy": 0}
     assert first["metadata_missing"] == ["loss"]
+    assert first["logs_skipped"]
     assert fallback.call_count == 1
 
 
