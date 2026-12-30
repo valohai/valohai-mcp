@@ -13,12 +13,13 @@ from pydantic import Field, with_config
 from valohai_mcp.api import JSONObject, JSONValue, ValohaiAPI, ValohaiAPIError
 from valohai_mcp.auth import get_request_api
 from valohai_mcp.settings import Settings
-from valohai_mcp.tools.context import fetch_project, is_uuid, project_name
+from valohai_mcp.tools.context import ENDED_STATUSES, fetch_project, is_uuid, project_name
 from valohai_mcp.tools.executions import truncate
 from valohai_mcp.tools.projects import CommitInfo, find_commit, summarize_commit
 from valohai_mcp.tools.runs import (
     convert_parameter,
     fetch_environments,
+    latest_metadata,
     latest_metrics,
     names,
     resolve_environment,
@@ -29,10 +30,17 @@ MAX_PAGE_BYTES = 32 * 1024
 TOOL_TIMEOUT = 30
 
 MAX_NODES = 30
+MAX_EDGES = 100
 MAX_NAME = 200
+MAX_DISPLAY_URL = 512
+MAX_KEYS = 16
+MAX_KEY_LENGTH = 100
+MAX_VALUE_BYTES = 512
 MAX_NODE_METRIC_BYTES = 512
 FINGERPRINT_BYTES = 8
 MAX_CURSOR_LENGTH = 64 + 2 * FINGERPRINT_BYTES * MAX_NODES
+
+MetadataKeys = Annotated[list[Annotated[str, Field(max_length=MAX_KEY_LENGTH)]], Field(max_length=MAX_KEYS)]
 
 
 class PipelineNode(TypedDict):
@@ -268,6 +276,17 @@ async def create_pipeline(api: ValohaiAPI, path: str, payload: JSONObject) -> St
         raise ToolError(UNKNOWN_OUTCOME) from e
 
 
+class Execution(TypedDict):
+    id: str
+    reference: str
+    status: str
+    duration: float | None
+    metadata: JSONObject | None
+    metadata_missing: NotRequired[list[str]]
+    metadata_omitted: NotRequired[int]
+    environment: str
+
+
 class NodeSummary(TypedDict):
     id: str
     name: str
@@ -275,7 +294,37 @@ class NodeSummary(TypedDict):
     status: str
 
 
-async def fetch_pipeline(api: ValohaiAPI, pipeline: str, project: str | None) -> JSONObject:
+class Node(NodeSummary):
+    execution: Execution | None
+
+
+class Edge(TypedDict):
+    source_node: str
+    source_type: str
+    source_key: str
+    target_node: str
+    target_type: str
+    target_key: str
+
+
+class PipelineReport(TypedDict):
+    id: str
+    project: str
+    counter: int
+    title: str
+    status: str
+    url: str
+    nodes: list[Node]
+    nodes_total: int
+    edges: list[Edge]
+    edges_total: int
+    edges_omitted: int
+    next_offset: int | None
+
+
+async def fetch_pipeline(
+    api: ValohaiAPI, pipeline: str, project: str | None, *, include_environment: bool = False
+) -> JSONObject:
     if re.fullmatch(r"=[0-9]+", pipeline):
         if not project:
             raise ToolError(f"Pipeline {pipeline} is a project counter. Pass project or give the pipeline ID.")
@@ -292,7 +341,8 @@ async def fetch_pipeline(api: ValohaiAPI, pipeline: str, project: str | None) ->
         if not is_uuid(identifier):
             raise ToolError("Give a pipeline ID or a counter like =3 with project, or a pipeline URL from get_context.")
     try:
-        return await api.get(f"pipelines/{identifier}/")
+        # include also applies to the executions embedded in the pipeline.
+        return await api.get(f"pipelines/{identifier}/", {"include": "environment"} if include_environment else None)
     except ValohaiAPIError as e:
         if e.status_code != 404:
             raise
@@ -301,6 +351,34 @@ async def fetch_pipeline(api: ValohaiAPI, pipeline: str, project: str | None) ->
 
 def json_size(value: object) -> int:
     return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
+
+
+def summarize_execution(execution: JSONObject, keys: list[str] | None) -> Execution:
+    result: Execution = {
+        "id": execution["id"],
+        "reference": f"#{execution['counter']}",
+        "status": execution["status"],
+        "duration": execution["duration"],  # None when stopped before running
+        "metadata": None,
+        "environment": truncate(execution["environment"]["name"], MAX_NAME),
+    }
+    metadata = latest_metadata(execution)
+    if metadata is None:
+        return result
+    if keys is not None:
+        if missing := [key for key in keys if key not in metadata]:
+            result["metadata_missing"] = missing
+        metadata = {key: metadata[key] for key in keys if key in metadata}
+    shown = {}
+    for key, value in metadata.items():
+        if len(shown) == MAX_KEYS:
+            break
+        if len(key) <= MAX_KEY_LENGTH and json_size(value) <= MAX_VALUE_BYTES:
+            shown[key] = value
+    result["metadata"] = shown
+    if omitted := len(metadata) - len(shown):
+        result["metadata_omitted"] = omitted
+    return result
 
 
 def embedded_execution(node: JSONObject) -> JSONObject | None:
@@ -317,8 +395,68 @@ def summarize_node(node: JSONObject) -> NodeSummary:
     }
 
 
+def report_node(node: JSONObject, executions: dict[str, Execution]) -> Node:
+    run = embedded_execution(node)
+    return {**summarize_node(node), "execution": None if run is None else executions[run["id"]]}
+
+
+def summarize_edge(edge: JSONObject) -> Edge:
+    return {
+        "source_node": edge["source_node"],
+        "source_type": edge["source_type"],
+        "source_key": truncate(edge["source_key"], MAX_NAME),
+        "target_node": edge["target_node"],
+        "target_type": edge["target_type"],
+        "target_key": truncate(edge["target_key"], MAX_NAME),
+    }
+
+
+def fit_page(report: PipelineReport, edges: list[JSONObject], offset: int) -> None:
+    # Each edge travels with its target, even when the source was on a different page.
+    nodes = report["nodes"]
+    limit = MAX_EDGES
+    while True:
+        targets = {node["id"] for node in nodes}
+        incoming = [edge for edge in edges if edge["target_node"] in targets]
+        report["edges"] = [summarize_edge(edge) for edge in incoming[:limit]]
+        end = offset + len(nodes)
+        report["next_offset"] = end if end < report["nodes_total"] else None
+        report["edges_omitted"] = len(incoming) - len(report["edges"])
+        if json_size(report) <= MAX_PAGE_BYTES:
+            return
+        if len(nodes) > 1:
+            # Keep the requested evidence intact and page the graph instead.
+            del nodes[(len(nodes) + 1) // 2 :]
+        elif report["edges"]:
+            limit = len(report["edges"]) // 2
+        else:
+            raise ToolError("Pipeline node exceeds the report size limit. Retry with metadata_keys=[].")
+
+
 def node_page(detail: JSONObject, offset: int) -> list[JSONObject]:
     return sorted(detail["nodes"], key=lambda node: node["id"])[offset : offset + MAX_NODES]
+
+
+def summarize_report(detail: JSONObject, keys: list[str] | None, offset: int) -> PipelineReport:
+    nodes = node_page(detail, offset)
+    runs = {run["id"]: run for node in nodes if (run := embedded_execution(node)) is not None}
+    executions = {key: summarize_execution(run, keys) for key, run in runs.items()}
+    report: PipelineReport = {
+        "id": detail["id"],
+        "project": truncate(project_name(detail["project"]), MAX_NAME),
+        "counter": detail["counter"],
+        "title": truncate(detail["title"], MAX_NAME),
+        "status": detail["status"],
+        "url": truncate(detail["urls"]["display"], MAX_DISPLAY_URL),
+        "nodes": [report_node(node, executions) for node in nodes],
+        "nodes_total": len(detail["nodes"]),
+        "edges": [],
+        "edges_total": len(detail["edges"]),
+        "edges_omitted": 0,
+        "next_offset": None,
+    }
+    fit_page(report, detail["edges"], offset)
+    return report
 
 
 class NodeStatus(NodeSummary):
@@ -517,7 +655,7 @@ def register_pipeline_reads(mcp: FastMCP, *, settings: Settings) -> None:
         """
         Follow a pipeline without waiting or polling individual executions. Returns the overall status and each
         node's status, execution ID and latest metrics. Poll with since_cursor=next_cursor to get only changed
-        nodes. Stop polling once complete, error or stopped.
+        nodes. Once complete, error or stopped, use get_pipeline_report for final results.
 
         Args:
             pipeline: The pipeline's ID, display URL or counter (=3, with project).
@@ -531,3 +669,33 @@ def register_pipeline_reads(mcp: FastMCP, *, settings: Settings) -> None:
                 return pipeline_status(detail, offset, since_cursor)
         except (TimeoutError, httpx.TimeoutException) as e:
             raise ToolError("Timed out checking the pipeline. Try again.") from e
+
+    @mcp.tool
+    async def get_pipeline_report(
+        pipeline: str,
+        project: str | None = None,
+        metadata_keys: MetadataKeys | None = None,
+        offset: Annotated[int, Field(ge=0)] = 0,
+    ) -> PipelineReport:
+        """
+        Get a finished pipeline's graph and results instead of looking up each execution. Includes status,
+        duration, environment and final metadata per execution.
+        Use get_pipeline_status while running. Join incoming edges by node ID. Null means unavailable.
+
+        Args:
+            pipeline: The pipeline's ID, display URL or counter (=3, with project).
+            project: The project's ID, owner/name, URL or name; needed for a counter.
+            metadata_keys: Final execution metadata keys to include. Omit for all within limits, [] for none.
+            offset: Pass next_offset for the next page in node ID order. Null next_offset means done.
+        """
+        api = get_request_api(settings)
+        try:
+            async with asyncio.timeout(TOOL_TIMEOUT):
+                detail = await fetch_pipeline(api, pipeline, project, include_environment=True)
+                if detail["status"] not in ENDED_STATUSES:
+                    raise ToolError(
+                        f"NOT_FINISHED: Pipeline {pipeline} is {detail['status']}. Check get_pipeline_status."
+                    )
+                return summarize_report(detail, metadata_keys, offset)
+        except (TimeoutError, httpx.TimeoutException) as e:
+            raise ToolError("Timed out reading the pipeline report. Try again.") from e
