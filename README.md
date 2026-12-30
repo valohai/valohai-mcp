@@ -92,6 +92,7 @@ The server refuses requests whose `Host` isn't localhost or the host of `VALOHAI
 | `find_project`                  | tool   | The projects for a Git remote URL (SSH and HTTPS forms alike) and/or a project name                                                            |
 | `suggest_project_settings`      | tool   | Suggest a name, owner and defaults for an unlinked repository, with the reasons for each                                                       |
 | `create_project`                | tool   | Preview project creation or, after approval, create the project, link its Git remote and verify the fetch                                      |
+| `list_pipelines`                | tool   | Pipeline definitions at a fetched commit or branch, with nodes, target parameter types and defaults                                            |
 | `list_steps`                    | tool   | The steps of a project's `valohai.yaml` at a commit or branch, with their parameters, inputs and environment                                   |
 | `list_environments`             | tool   | The environments a project can run in, the default first: GPU, description, price per hour, queue length                                       |
 | `start_execution`               | tool   | Start a step at a pushed commit, after checking parameters, inputs and environment; `dry_run` only checks                                      |
