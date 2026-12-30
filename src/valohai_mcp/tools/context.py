@@ -418,6 +418,7 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         tasks and =<counter> for pipelines; ages are measured from as_of.
 
         For more about executions, pass IDs from here to list_executions and get_execution_failure_details.
+        Follow a pipeline with get_pipeline_status. For a finished pipeline, use get_pipeline_report.
 
         Args:
             project: The project's ID, owner/name, URL, or name.

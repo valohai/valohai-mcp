@@ -650,7 +650,7 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         Confirm the pipeline, exact commit, values and node environments unless the user already specified them.
         Check deployments explicitly. Project defaults are resolved again at start. To launch, pass dry_run=false
         and request.commit.identifier instead of branch. Returns ID, counter, status and URL without waiting.
-        Never retry an uncertain start: check get_context.
+        Follow the returned ID with get_pipeline_status. Never retry an uncertain start: check get_context.
 
         Args:
             project: The project's ID, owner/name, URL or name.
@@ -659,7 +659,8 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
                 {"nodes":[{"name":"a","type":"execution","step":"train",
                 "override":{"parameters":[{"name":"epochs","default":5}]}},
                 {"name":"b","type":"execution","step":"score"}],
-                "edges":[{"source":"a.output.model.bin","target":"b.input.model"}]}.
+                "edges":[{"source":"a.output.*","target":"b.input.model"}]}.
+                Use * to pass all outputs, or a known filename or glob to select files. Never guess filenames.
                 Valohai validates the graph on creation.
             commit: Full fetched identifier. A prefix is accepted for preview only.
             branch: Preview the newest fetched commit on this branch or tag instead of passing commit.

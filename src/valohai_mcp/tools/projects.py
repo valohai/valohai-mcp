@@ -372,6 +372,7 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         type, default, whether optional, choices) and inputs (name, default, whether optional), its image, and the
         environment it asks for. Use it before start_execution, to know which step to run and what it accepts.
 
+        For uploaded code, pass get_context's code.commit verbatim, including the leading ~.
         Without commit or branch, uses the project's newest commit fetched from Git, on whichever branch; pass the
         user's current branch (`git branch --show-current`) to get its newest commit instead. Only commits Valohai
         has fetched are known; if the commit or branch isn't, it fails with COMMIT_NOT_FOUND.
