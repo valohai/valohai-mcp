@@ -99,10 +99,31 @@ async def test_preview_then_start_template_with_deployment(server: ASGIServer, v
     assert json.loads(create.calls.last.request.content) == {**BASE, "name": "build"}
 
 
+async def test_override_preserves_other_pipeline_defaults(server: ASGIServer, valohai_api: respx.MockRouter):
+    mock_project(valohai_api)
+    create = valohai_api.post("pipelines/").respond(201, json=CREATED)
+    result = await call(server, "start_pipeline", **START, pipeline="build", parameters={"iterations": "5"})
+    assert result == {
+        "dry_run": False,
+        "request": {**REQUEST, "parameters": {"iterations": 5, "threshold": 0.3}},
+        "pipeline": STARTED,
+    }
+    assert json.loads(create.calls.last.request.content) == {
+        **BASE,
+        "nodes": NODES,
+        "edges": EDGES,
+        "parameters": {
+            "iterations": {"config": EPOCHS, "expression": 5},
+            "threshold": {"config": CUTOFF, "expression": 0.3},
+        },
+    }
+
+
 @pytest.mark.parametrize(
     ("arguments", "error"),
     [
         ({"pipeline": "build", "commit": "4c30"}, "full commit"),
+        ({"pipeline": "build", "parameters": {"iterations": 0}}, "minimum"),
     ],
 )
 async def test_refused_before_post(server: ASGIServer, valohai_api: respx.MockRouter, arguments: dict, error: str):

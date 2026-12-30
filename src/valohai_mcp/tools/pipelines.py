@@ -11,7 +11,7 @@ from valohai_mcp.auth import get_request_api
 from valohai_mcp.settings import Settings
 from valohai_mcp.tools.context import fetch_project, project_name
 from valohai_mcp.tools.projects import CommitInfo, find_commit, summarize_commit
-from valohai_mcp.tools.runs import fetch_environments, names, resolve_environment
+from valohai_mcp.tools.runs import convert_parameter, fetch_environments, names, resolve_environment
 
 MAX_PIPELINES = 30
 MAX_DEFINITION_BYTES = 32 * 1024
@@ -152,14 +152,37 @@ class StartResult(TypedDict):
     pipeline: StartedPipeline | None
 
 
-def pipeline_values(template: JSONObject) -> JSONObject:
+def pipeline_values(template: JSONObject, steps: dict[str, JSONObject], given: JSONObject) -> JSONObject:
+    parameters = {p["name"]: p for p in template.get("parameters", [])}
+    for name in given:
+        if name not in parameters:
+            raise ToolError(f"Unknown pipeline parameter {name!r}. Choose from: {names(parameters)}.")
+
+    targets = parameter_targets(template, steps) if given else {}
     values = {}
-    for parameter in template.get("parameters", []):
-        name = parameter["name"]
-        if parameter.get("default") is None:
-            raise ToolError(f"Give pipeline parameter {name!r} a default in valohai.yaml.")
-        values[name] = parameter["default"]
+    for name, parameter in parameters.items():
+        if name not in given:
+            # Keep committed defaults as-is; only caller-supplied values need conversion.
+            if parameter.get("default") is None:
+                raise ToolError(f"Give a value for pipeline parameter {name!r}.")
+            values[name] = parameter["default"]
+            continue
+        if parameter_type(parameter, targets) is None:
+            raise ToolError(f"Can't validate {name!r}: check for missing targets or conflicting types in valohai.yaml.")
+        # Targets can agree on type but differ in their choices or limits.
+        for path in parameter["targets"]:
+            values[name] = convert_parameter(targets[path], given[name])
     return values
+
+
+def graph_with_parameters(template: JSONObject, values: JSONObject) -> JSONObject:
+    # create-from-template takes no overrides. Retain the graph and all declarations, even for unchanged
+    # parameters. Valohai validates the graph and propagates the values to their targets.
+    return {
+        "nodes": template["nodes"],
+        "edges": template.get("edges", []),
+        "parameters": {p["name"]: {"config": p, "expression": values[p["name"]]} for p in template["parameters"]},
+    }
 
 
 UNKNOWN_OUTCOME = "The pipeline may have started. Check recent runs with get_context before trying again."
@@ -209,6 +232,7 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
         pipeline: str,
         commit: str | None = None,
         branch: str | None = None,
+        parameters: dict[str, JSONValue] | None = None,
         title: str | None = None,
         dry_run: bool = True,
     ) -> StartResult:
@@ -224,6 +248,7 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
             pipeline: A pipeline name from list_pipelines.
             commit: Full fetched identifier. A prefix is accepted for preview only.
             branch: Preview the newest fetched commit on this branch or tag instead of passing commit.
+            parameters: Pipeline parameters by name; omitted values use the pipeline defaults.
             title: Optional title for the run.
             dry_run: True (default) checks without creating anything, including for deployment pipelines.
         """
@@ -243,14 +268,18 @@ def register(mcp: FastMCP, *, settings: Settings) -> None:
                 "Preview with dry_run=true, then pass the approved full commit identifier, not a branch or prefix."
             )
         steps = definitions(revision, "step")
+        path = "pipelines/"
         templates = definitions(revision, "pipeline")
         if pipeline not in templates:
             raise ToolError(f"Unknown pipeline {pipeline!r}. Choose from: {names(templates)}.")
         template = templates[pipeline]
         nodes = describe_nodes(template, steps, environments)
-        values = pipeline_values(template)
-        path = "pipelines/create-from-template/"
-        payload = {"name": pipeline}
+        values = pipeline_values(template, steps, parameters or {})
+        if parameters:
+            payload = graph_with_parameters(template, values)
+        else:
+            path = "pipelines/create-from-template/"
+            payload = {"name": pipeline}
 
         request: PipelineRequest = {
             "project": project_name(detail),
